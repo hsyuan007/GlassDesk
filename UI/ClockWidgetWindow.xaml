@@ -3,11 +3,14 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         WindowStyle="None"
         AllowsTransparency="True"
+        UseLayoutRounding="True"
+        SnapsToDevicePixels="True"
+        TextOptions.TextRenderingMode="Grayscale"
         Background="Transparent"
         ResizeMode="NoResize"
         ShowInTaskbar="False"
         SizeToContent="WidthAndHeight">
-    <!-- 纯透明无框极简桌面艺术大时钟（零黑底、零边框，完美融入明亮梦幻壁纸） -->
+    <!-- 纯透明无框极简桌面艺术大时钟（零黑底、零边框，大号 Ideal 顺滑抗锯齿 + 小号 Display 锐利对齐） -->
     <Border x:Name="ClockRoot"
             Padding="14,6,18,8"
             Background="#01FFFFFF"
@@ -20,39 +23,45 @@
             <Grid>
                 <TextBlock x:Name="TimeShadowText"
                            Text="21:45"
-                           FontFamily="Segoe UI Variable Display, Segoe UI Light, Microsoft YaHei UI Light"
-                           FontSize="68"
-                           FontWeight="Light"
-                           Foreground="#52261A52"
-                           LineHeight="72"
+                           FontFamily="Segoe UI Variable Display, Segoe UI, Microsoft YaHei UI"
+                           FontSize="66"
+                           FontWeight="Normal"
+                           TextOptions.TextFormattingMode="Ideal"
+                           Foreground="#3C1E143E"
+                           LineHeight="70"
                            LineStackingStrategy="BlockLineHeight"
-                           Margin="1.5,2,0,0"
+                           Margin="0,2,0,0"
                            IsHitTestVisible="False"/>
                 <TextBlock x:Name="TimeText"
                            Text="21:45"
-                           FontFamily="Segoe UI Variable Display, Segoe UI Light, Microsoft YaHei UI Light"
-                           FontSize="68"
-                           FontWeight="Light"
+                           FontFamily="Segoe UI Variable Display, Segoe UI, Microsoft YaHei UI"
+                           FontSize="66"
+                           FontWeight="Normal"
+                           TextOptions.TextFormattingMode="Ideal"
                            Foreground="#FFFFFF"
-                           LineHeight="72"
+                           LineHeight="70"
                            LineStackingStrategy="BlockLineHeight"/>
             </Grid>
 
-            <Grid Margin="4,2,0,0">
+            <Grid Margin="3,2,0,0">
                 <TextBlock x:Name="DateShadowText"
                            Text="12月30日 · 星期三"
-                           FontFamily="Segoe UI Variable Text, Microsoft YaHei UI"
-                           FontSize="15.5"
-                           FontWeight="Medium"
-                           Foreground="#5C241848"
-                           Margin="1,1.2,0,0"
+                           FontFamily="Microsoft YaHei UI, Segoe UI"
+                           FontSize="15"
+                           FontWeight="SemiBold"
+                           TextOptions.TextFormattingMode="Display"
+                           TextOptions.TextHintingMode="Fixed"
+                           Foreground="#461E143E"
+                           Margin="0,1,0,0"
                            IsHitTestVisible="False"/>
                 <TextBlock x:Name="DateText"
                            Text="12月30日 · 星期三"
-                           FontFamily="Segoe UI Variable Text, Microsoft YaHei UI"
-                           FontSize="15.5"
-                           FontWeight="Medium"
-                           Foreground="#F6F4FF"/>
+                           FontFamily="Microsoft YaHei UI, Segoe UI"
+                           FontSize="15"
+                           FontWeight="SemiBold"
+                           TextOptions.TextFormattingMode="Display"
+                           TextOptions.TextHintingMode="Fixed"
+                           Foreground="#F8F6FF"/>
             </Grid>
         </StackPanel>
     </Border>

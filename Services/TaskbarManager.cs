@@ -1,3 +1,4 @@
+using System.IO;
 using Microsoft.Win32;
 using GlassDesk.Interop;
 
@@ -11,8 +12,42 @@ public static class TaskbarManager
     private const string RunKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
     private const string RunValueName = "GlassDesk";
     private const int ToggleDesktopIconsCmd = 0x7402;
+    private static volatile bool _hidDesktopIconsThisSession;
 
-    public static void EnsureTaskbarRestoredOnExit() => TrayLayout.Restore();
+    private static string DesktopIconsGuardFilePath => Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+        "GlassDesk",
+        "desktop-icons-guard.dat");
+
+    /// <summary>
+    /// 安全退出 / 崩溃退出时归还全部屏幕任务栏、工作区，并自动恢复系统原生桌面图标显示（不篡改用户 config.json 偏好）。
+    /// </summary>
+    public static void EnsureTaskbarRestoredOnExit()
+    {
+        TrayLayout.Restore();
+        if (_hidDesktopIconsThisSession || File.Exists(DesktopIconsGuardFilePath))
+        {
+            SetDesktopIconsVisible(true);
+        }
+    }
+
+    /// <summary>
+    /// 供独立守护进程 (--tray-guard) 在主进程崩溃或被强杀后调用：若本实例曾隐藏桌面图标，自动将其恢复显示。
+    /// </summary>
+    internal static void RestoreDesktopIconsIfGuarded(int ownerPid)
+    {
+        try
+        {
+            if (!File.Exists(DesktopIconsGuardFilePath)) return;
+            string raw = File.ReadAllText(DesktopIconsGuardFilePath).Trim();
+            if (int.TryParse(raw, out int savedPid) && savedPid == ownerPid)
+            {
+                SetDesktopIconsVisible(true);
+                try { File.Delete(DesktopIconsGuardFilePath); } catch { }
+            }
+        }
+        catch { }
+    }
 
     /// <summary>
     /// 查询当前桌面原生图标是否处于隐藏状态。
@@ -25,18 +60,71 @@ public static class TaskbarManager
     }
 
     /// <summary>
-    /// 通过向 SHELLDLL_DefView 发送标准菜单命令安全切换原生桌面图标显隐（零注入、随时可右键桌面恢复）。
+    /// 通过向 SHELLDLL_DefView 发送标准菜单命令安全切换原生桌面图标显隐（零注入、防挂起超时、带状态复核与强杀恢复护栏）。
     /// </summary>
     public static void SetDesktopIconsVisible(bool visible)
     {
         IntPtr defView = FindDesktopDefView();
         IntPtr listView = FindDesktopListView();
         if (defView == IntPtr.Zero || listView == IntPtr.Zero) return;
+
         bool currentlyVisible = Win32.IsWindowVisible(listView);
         if (currentlyVisible != visible)
         {
-            Win32.SendMessage(defView, Win32.WM_COMMAND, new IntPtr(ToggleDesktopIconsCmd), IntPtr.Zero);
+            Win32.SendMessageTimeout(
+                defView,
+                Win32.WM_COMMAND,
+                new IntPtr(ToggleDesktopIconsCmd),
+                IntPtr.Zero,
+                Win32.SMTO_ABORTIFHUNG,
+                600,
+                out _);
+
+            // 若 Explorer 瞬态未响应第一次切换，短间隔后补发一次并复核
+            if (Win32.IsWindowVisible(listView) != visible)
+            {
+                Thread.Sleep(45);
+                Win32.SendMessageTimeout(
+                    defView,
+                    Win32.WM_COMMAND,
+                    new IntPtr(ToggleDesktopIconsCmd),
+                    IntPtr.Zero,
+                    Win32.SMTO_ABORTIFHUNG,
+                    600,
+                    out _);
+            }
         }
+
+        if (!visible)
+        {
+            _hidDesktopIconsThisSession = true;
+            WriteDesktopIconsGuard();
+        }
+        else
+        {
+            _hidDesktopIconsThisSession = false;
+            ClearDesktopIconsGuard();
+        }
+    }
+
+    private static void WriteDesktopIconsGuard()
+    {
+        try
+        {
+            string? dir = Path.GetDirectoryName(DesktopIconsGuardFilePath);
+            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+            File.WriteAllText(DesktopIconsGuardFilePath, Environment.ProcessId.ToString());
+        }
+        catch { }
+    }
+
+    private static void ClearDesktopIconsGuard()
+    {
+        try
+        {
+            if (File.Exists(DesktopIconsGuardFilePath)) File.Delete(DesktopIconsGuardFilePath);
+        }
+        catch { }
     }
 
     private static IntPtr FindDesktopDefView()

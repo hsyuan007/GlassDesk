@@ -8,7 +8,8 @@
         SnapsToDevicePixels="True"
         TextOptions.TextFormattingMode="Display"
         TextOptions.TextRenderingMode="Grayscale"
-        FontFamily="Segoe UI, Microsoft YaHei UI"
+        TextOptions.TextHintingMode="Fixed"
+        FontFamily="Microsoft YaHei UI, Segoe UI"
         Background="Transparent"
         ResizeMode="NoResize"
         ShowInTaskbar="False"
@@ -49,7 +50,7 @@
             ClipToBounds="True">
         <Grid Background="#01FFFFFF">
             <Grid.RowDefinitions>
-                <RowDefinition Height="46"/>
+                <RowDefinition x:Name="HeaderRowDef" Height="46"/>
                 <RowDefinition Height="*"/>
             </Grid.RowDefinitions>
 
@@ -141,23 +142,98 @@
                 </Grid>
             </Border>
 
-            <!-- 整齐 5 列图标网格 -->
+            <!-- 整齐 5 列图标网格（常规盒模式） -->
             <ScrollViewer x:Name="ContentScroll"
                           Grid.Row="1"
+                          Background="#01FFFFFF"
                           VerticalScrollBarVisibility="Auto"
                           HorizontalScrollBarVisibility="Disabled"
-                          Padding="12,10,6,10">
+                          Padding="12,10,6,10"
+                          MouseRightButtonUp="BodyBlank_MouseRightButtonUp">
                 <WrapPanel x:Name="ItemsPanel" Orientation="Horizontal"/>
             </ScrollViewer>
+
+            <!-- PS4 / PS5 风格透明长条圆角画廊（零裁剪安全留白 + 滚轮惯性横滑 + 焦点右下优雅浮名） -->
+            <Grid x:Name="Ps4StripHost"
+                  Grid.Row="1"
+                  Visibility="Collapsed"
+                  Background="#01FFFFFF"
+                  ClipToBounds="False"
+                  PreviewMouseWheel="Ps4Scroll_PreviewMouseWheel"
+                  PreviewMouseMove="Ps4Scroll_PreviewMouseMove"
+                  MouseLeave="Ps4Scroll_MouseLeave"
+                  MouseRightButtonUp="BodyBlank_MouseRightButtonUp">
+                <ScrollViewer x:Name="Ps4Scroll"
+                              Background="{x:Null}"
+                              HorizontalScrollBarVisibility="Hidden"
+                              VerticalScrollBarVisibility="Disabled"
+                              CanContentScroll="False">
+                    <StackPanel x:Name="Ps4ItemsPanel"
+                                Orientation="Horizontal"
+                                VerticalAlignment="Top"
+                                Margin="28,14,28,26"
+                                Background="{x:Null}"
+                                ClipToBounds="False"/>
+                </ScrollViewer>
+
+                <!-- 主机级浮动完整标题层（仅聚焦时优雅浮现在焦点卡片右侧下方，零重排平滑跟随） -->
+                <Canvas x:Name="Ps4FloatingCanvas"
+                        IsHitTestVisible="False"
+                        ClipToBounds="True">
+                    <Grid x:Name="Ps4FloatingTitleHost"
+                          Opacity="0"
+                          IsHitTestVisible="False">
+                        <Grid.RenderTransform>
+                            <TranslateTransform x:Name="Ps4FloatingTitleTx" X="0" Y="0"/>
+                        </Grid.RenderTransform>
+                        <TextBlock x:Name="Ps4FloatingTitleShadow"
+                                   Text=""
+                                   FontSize="15"
+                                   FontWeight="Bold"
+                                   Margin="0,1,0,-1"
+                                   TextTrimming="CharacterEllipsis"
+                                   TextWrapping="NoWrap"
+                                   IsHitTestVisible="False"/>
+                        <TextBlock x:Name="Ps4FloatingTitleText"
+                                   Text=""
+                                   FontSize="15"
+                                   FontWeight="Bold"
+                                   TextTrimming="CharacterEllipsis"
+                                   TextWrapping="NoWrap"/>
+                    </Grid>
+                </Canvas>
+            </Grid>
+
+            <!-- 左边缘缩放热区（全透明模式下悬停柔光显框，支持左拉自由调宽） -->
+            <Thumb x:Name="ResizeLeftThumb"
+                   Grid.Row="1"
+                   Width="10"
+                   HorizontalAlignment="Left"
+                   VerticalAlignment="Stretch"
+                   Margin="0,0,0,18"
+                   Cursor="SizeWE"
+                   MouseEnter="ResizeEdge_MouseEnter"
+                   MouseLeave="ResizeEdge_MouseLeave"
+                   DragStarted="ResizeThumb_DragStarted"
+                   DragDelta="ResizeLeft_DragDelta"
+                   DragCompleted="ResizeThumb_DragCompleted">
+                <Thumb.Template>
+                    <ControlTemplate TargetType="Thumb">
+                        <Border Background="#01FFFFFF"/>
+                    </ControlTemplate>
+                </Thumb.Template>
+            </Thumb>
 
             <!-- 右边缘缩放热区 -->
             <Thumb x:Name="ResizeRightThumb"
                    Grid.Row="1"
-                   Width="7"
+                   Width="10"
                    HorizontalAlignment="Right"
                    VerticalAlignment="Stretch"
                    Margin="0,0,0,18"
                    Cursor="SizeWE"
+                   MouseEnter="ResizeEdge_MouseEnter"
+                   MouseLeave="ResizeEdge_MouseLeave"
                    DragStarted="ResizeThumb_DragStarted"
                    DragDelta="ResizeRight_DragDelta"
                    DragCompleted="ResizeThumb_DragCompleted">
@@ -171,11 +247,13 @@
             <!-- 下边缘缩放热区 -->
             <Thumb x:Name="ResizeBottomThumb"
                    Grid.Row="1"
-                   Height="7"
+                   Height="10"
                    HorizontalAlignment="Stretch"
                    VerticalAlignment="Bottom"
-                   Margin="0,0,18,0"
+                   Margin="14,0,22,0"
                    Cursor="SizeNS"
+                   MouseEnter="ResizeEdge_MouseEnter"
+                   MouseLeave="ResizeEdge_MouseLeave"
                    DragStarted="ResizeThumb_DragStarted"
                    DragDelta="ResizeBottom_DragDelta"
                    DragCompleted="ResizeThumb_DragCompleted">
@@ -189,27 +267,29 @@
             <!-- 右下角隐形缩放手柄（悬停显现） -->
             <Thumb x:Name="ResizeThumb"
                    Grid.Row="1"
-                   Width="20"
-                   Height="20"
+                   Width="22"
+                   Height="22"
                    HorizontalAlignment="Right"
                    VerticalAlignment="Bottom"
                    Margin="0,0,2,2"
                    Cursor="SizeNWSE"
+                   MouseEnter="ResizeEdge_MouseEnter"
+                   MouseLeave="ResizeEdge_MouseLeave"
                    DragStarted="ResizeThumb_DragStarted"
                    DragDelta="ResizeThumb_DragDelta"
                    DragCompleted="ResizeThumb_DragCompleted">
                 <Thumb.Template>
                     <ControlTemplate TargetType="Thumb">
-                        <Border x:Name="Handle" Background="#05FFFFFF" Opacity="0.25">
-                            <Path Data="M 6,15 L 15,6 M 10,15 L 15,10"
-                                  Stroke="#AA7A89AA"
-                                  StrokeThickness="1.35"
+                        <Border x:Name="Handle" Background="#05FFFFFF" Opacity="0.35">
+                            <Path Data="M 6,17 L 17,6 M 11,17 L 17,11"
+                                  Stroke="#CC7A89AA"
+                                  StrokeThickness="1.5"
                                   StrokeStartLineCap="Round"
                                   StrokeEndLineCap="Round"/>
                         </Border>
                         <ControlTemplate.Triggers>
                             <Trigger Property="IsMouseOver" Value="True">
-                                <Setter TargetName="Handle" Property="Opacity" Value="0.9"/>
+                                <Setter TargetName="Handle" Property="Opacity" Value="0.95"/>
                             </Trigger>
                         </ControlTemplate.Triggers>
                     </ControlTemplate>

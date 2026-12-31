@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Collections.Concurrent;
 using System.IO;
 using System.Runtime.InteropServices;
@@ -11,25 +12,164 @@ using GlassDesk.Interop;
 namespace GlassDesk.Services;
 
 /// <summary>
+/// 主机横条专用图标分析结果：自动裁去 Windows .ico 四周冗余透明留白，并智能区分「满幅封面」与「透明异形图标」。
+/// </summary>
+public readonly record struct ConsoleTileIconResult(ImageSource? Source, bool IsFullBleed);
+
+/// <summary>
 /// 高清 Windows Shell 图标提取与缓存服务：
 /// 按实际像素选择源图，快捷方式优先使用目标图标，文件夹和文档使用大图标列表。
 /// </summary>
 public static class IconHelper
 {
-    private const int MaxCacheEntries = 360;
+    private const int MaxCacheEntries = 160;
+    private const int MaxTileCacheEntries = 120;
     private static readonly ConcurrentDictionary<string, ImageSource?> Cache = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly ConcurrentDictionary<string, ConsoleTileIconResult> TileCache = new(StringComparer.OrdinalIgnoreCase);
 
     public static ImageSource? GetIcon(string path, bool hideShortcutArrows = true, double displayPixels = 38)
     {
         if (string.IsNullOrWhiteSpace(path)) return null;
-        // 按常用资源档位缓存，避免把一张小图反复放大，超过上限时自动清理防长周期内存累积
-        int pixels = displayPixels <= 32 ? 32 : displayPixels <= 48 ? 48 : displayPixels <= 64 ? 64 : 128;
+        // 精准匹配清晰档位：<=144px 归入 128px 档（单张 64KB 永不进 LOH，省 75% 内存），仅超大封面才升 256px
+        int pixels = displayPixels <= 32 ? 32 : displayPixels <= 48 ? 48 : displayPixels <= 64 ? 64 : displayPixels <= 144 ? 128 : 256;
         string key = pixels + (hideShortcutArrows ? "NA|" : "AR|") + path;
         if (Cache.Count >= MaxCacheEntries && !Cache.ContainsKey(key)) Cache.Clear();
         return Cache.GetOrAdd(key, _ => ExtractIconInternal(path, hideShortcutArrows, pixels));
     }
 
-    public static void ClearCache() => Cache.Clear();
+    /// <summary>
+    /// 获取供横条「满框圆角封面」使用的智能裁剪图标：
+    /// 自动剔除 .ico 四周冗余透明空白边；方形/大圆角封面标记 IsFullBleed=true 100% 铺满大圆角卡片，
+    /// 圆形/异形/文件夹图标标记 IsFullBleed=false 保留通透玻璃底板并饱满放大居中不切残。
+    /// </summary>
+    public static ConsoleTileIconResult GetConsoleTileIcon(string path, bool hideShortcutArrows = true, double displayPixels = 128)
+    {
+        if (string.IsNullOrWhiteSpace(path)) return new ConsoleTileIconResult(null, false);
+        int pixels = displayPixels <= 64 ? 64 : displayPixels <= 144 ? 128 : 256;
+        string key = pixels + (hideShortcutArrows ? "TNA|" : "TAR|") + path;
+        if (TileCache.Count >= MaxTileCacheEntries && !TileCache.ContainsKey(key)) TileCache.Clear();
+        return TileCache.GetOrAdd(key, _ =>
+        {
+            // 直接按需提取后做紧致像素裁剪，不在 Cache 里双份长期滞留 256px 原始未裁大图
+            var raw = ExtractIconInternal(path, hideShortcutArrows, pixels);
+            if (raw is BitmapSource bmp) return AnalyzeAndTrimIcon(bmp);
+            return new ConsoleTileIconResult(raw, false);
+        });
+    }
+
+    /// <summary>
+    /// 纯像素分析与自动裁去透明废边（基于 ArrayPool 零 LOH 大对象堆分配，供单元测试直接校验分类精度）。
+    /// </summary>
+    public static ConsoleTileIconResult AnalyzeAndTrimIcon(BitmapSource source)
+    {
+        byte[]? rented = null;
+        try
+        {
+            int w = source.PixelWidth;
+            int h = source.PixelHeight;
+            if (w < 8 || h < 8) return new ConsoleTileIconResult(source, false);
+
+            BitmapSource bgra = source.Format == PixelFormats.Bgra32
+                ? source
+                : new FormatConvertedBitmap(source, PixelFormats.Bgra32, null, 0);
+
+            int stride = w * 4;
+            int totalBytes = stride * h;
+            rented = ArrayPool<byte>.Shared.Rent(totalBytes);
+            bgra.CopyPixels(rented, stride, 0);
+
+            int minX = w, minY = h, maxX = -1, maxY = -1;
+            int opaqueCount = 0;
+
+            for (int y = 0; y < h; y++)
+            {
+                int row = y * stride;
+                for (int x = 0; x < w; x++)
+                {
+                    byte a = rented[row + x * 4 + 3];
+                    if (a >= 24)
+                    {
+                        opaqueCount++;
+                        if (x < minX) minX = x;
+                        if (x > maxX) maxX = x;
+                        if (y < minY) minY = y;
+                        if (y > maxY) maxY = y;
+                    }
+                }
+            }
+
+            if (maxX < minX || maxY < minY) return new ConsoleTileIconResult(source, false);
+
+            int bw = maxX - minX + 1;
+            int bh = maxY - minY + 1;
+            double aspect = Math.Min(bw, bh) / (double)Math.Max(bw, bh);
+            double fillRatio = opaqueCount / (double)(bw * bh);
+
+            // 方形或大圆角满幅游戏/应用封面：检查紧致包围盒 12% 内缩四角是否全不透明 + 实心率 >= 80%
+            bool cornerTL = IsOpaqueAt(rented, stride, w, h, minX + (int)(bw * 0.12), minY + (int)(bh * 0.12));
+            bool cornerTR = IsOpaqueAt(rented, stride, w, h, maxX - (int)(bw * 0.12), minY + (int)(bh * 0.12));
+            bool cornerBL = IsOpaqueAt(rented, stride, w, h, minX + (int)(bw * 0.12), maxY - (int)(bh * 0.12));
+            bool cornerBR = IsOpaqueAt(rented, stride, w, h, maxX - (int)(bw * 0.12), maxY - (int)(bh * 0.12));
+            bool allCornersOpaque = cornerTL && cornerTR && cornerBL && cornerBR;
+
+            bool isFullBleed = fillRatio >= 0.80 && aspect >= 0.86 && allCornersOpaque && bw >= 16 && bh >= 16;
+
+            int cropX = minX, cropY = minY, cropW = bw, cropH = bh;
+            if (isFullBleed)
+            {
+                int side = Math.Min(bw, bh);
+                int inset = side >= 32 ? 1 : 0;
+                cropX = minX + (bw - side) / 2 + inset;
+                cropY = minY + (bh - side) / 2 + inset;
+                cropW = Math.Max(8, side - inset * 2);
+                cropH = Math.Max(8, side - inset * 2);
+            }
+
+            if (cropX == 0 && cropY == 0 && cropW == w && cropH == h)
+            {
+                return new ConsoleTileIconResult(source, isFullBleed);
+            }
+
+            // 独立紧致像素拷贝，彻底斩断 CroppedBitmap 对原大图的强引用，释放原始未裁位图内存
+            int dstStride = cropW * 4;
+            byte[]? croppedBuf = ArrayPool<byte>.Shared.Rent(dstStride * cropH);
+            try
+            {
+                for (int y = 0; y < cropH; y++)
+                {
+                    Buffer.BlockCopy(rented, (cropY + y) * stride + cropX * 4, croppedBuf, y * dstStride, dstStride);
+                }
+                var compact = BitmapSource.Create(cropW, cropH, 96, 96, PixelFormats.Bgra32, null, croppedBuf, dstStride);
+                compact.Freeze();
+                return new ConsoleTileIconResult(compact, isFullBleed);
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(croppedBuf);
+            }
+        }
+        catch
+        {
+            return new ConsoleTileIconResult(source, false);
+        }
+        finally
+        {
+            if (rented != null) ArrayPool<byte>.Shared.Return(rented);
+        }
+    }
+
+    private static bool IsOpaqueAt(byte[] buf, int stride, int w, int h, int x, int y)
+    {
+        int cx = Math.Clamp(x, 0, w - 1);
+        int cy = Math.Clamp(y, 0, h - 1);
+        return buf[cy * stride + cx * 4 + 3] >= 24;
+    }
+
+    public static void ClearCache()
+    {
+        Cache.Clear();
+        TileCache.Clear();
+    }
 
     private static ImageSource? ExtractIconInternal(string path, bool hideShortcutArrows, int pixels)
     {

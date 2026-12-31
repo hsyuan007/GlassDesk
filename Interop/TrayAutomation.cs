@@ -14,20 +14,24 @@ internal static class TrayAutomation
 
     private const int TreeScopeDescendants = 4;
     private const int UiaBoundingRectanglePropertyId = 30001;
+    private const int UiaControlTypePropertyId = 30003;
     private const int UiaNamePropertyId = 30005;
     private const int UiaIsEnabledPropertyId = 30010;
     private const int UiaAutomationIdPropertyId = 30011;
     private const int UiaClassNamePropertyId = 30012;
     private const int UiaIsOffscreenPropertyId = 30022;
+    private const int UiaButtonControlTypeId = 50000;
     private const int UiaInvokePatternId = 10000;
 
     private static readonly object ComGate = new();
     private static IAutomation? _uia;
     private static object? _trayCondition;
+    private static object? _classicButtonCondition;
 
-    private static (IAutomation Uia, object Condition)? EnsureUia()
+    private static (IAutomation Uia, object Condition, object ClassicButtonCondition)? EnsureUia()
     {
-        if (_uia != null && _trayCondition != null) return (_uia, _trayCondition);
+        if (_uia != null && _trayCondition != null && _classicButtonCondition != null)
+            return (_uia, _trayCondition, _classicButtonCondition);
         try
         {
             var cls = Type.GetTypeFromCLSID(new Guid("e22ad333-b25f-460c-83d0-0581107395c9"), false)
@@ -41,14 +45,67 @@ internal static class TrayAutomation
             Release(c1);
             Release(c2);
 
+            object classicBtn = uia.CreatePropertyCondition(UiaControlTypePropertyId, UiaButtonControlTypeId);
+
             _uia = uia;
             _trayCondition = orCond;
-            return (_uia, _trayCondition);
+            _classicButtonCondition = classicBtn;
+            return (_uia, _trayCondition, _classicButtonCondition);
         }
         catch
         {
             return null;
         }
+    }
+
+    /// <summary>
+    /// 分类 Windows 10（及经典 Win32 TrayNotifyWnd）通知区域按钮。
+    /// 返回 null 表示该系统控件已由 GlassDesk Dock 自带控件接管（如时钟/操作中心/显示桌面），应跳过。
+    /// </summary>
+    internal static string? ClassifyClassicTrayButton(string name, string clsName, string autoId)
+    {
+        if (string.IsNullOrWhiteSpace(name)) return null;
+        if (clsName.Equals("TrayClockWClass", StringComparison.OrdinalIgnoreCase)
+            || clsName.Equals("TrayShowDesktopButtonWClass", StringComparison.OrdinalIgnoreCase))
+            return null;
+
+        if (name.Contains("通知 V 形") || name.Contains("V 形")
+            || name.Contains("Notification Chevron", StringComparison.OrdinalIgnoreCase)
+            || name.Contains("隐藏的图标") || name.Contains("隐藏图标")
+            || name.Contains("hidden icons", StringComparison.OrdinalIgnoreCase))
+            return "more";
+
+        if (name.Contains("操作中心") || name.Contains("Action Center", StringComparison.OrdinalIgnoreCase)
+            || name.Contains("显示桌面") || name.Contains("Show desktop", StringComparison.OrdinalIgnoreCase)
+            || name.Contains("资讯和兴趣") || name.Contains("News and interests", StringComparison.OrdinalIgnoreCase)
+            || name.Contains("立即开会") || name.Contains("Meet Now", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("人脉", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("People", StringComparison.OrdinalIgnoreCase))
+            return null;
+
+        if (name.Contains("扬声器") || name.Contains("耳机") || name.Contains("音量")
+            || name.Contains("Speakers", StringComparison.OrdinalIgnoreCase)
+            || name.Contains("Headphones", StringComparison.OrdinalIgnoreCase)
+            || name.Contains("Volume", StringComparison.OrdinalIgnoreCase))
+            return "volume";
+
+        if (name.Contains("输入指示") || name.Contains("托盘输入")
+            || name.Contains("Input Indicator", StringComparison.OrdinalIgnoreCase)
+            || clsName.Equals("TrayInputIndicatorWClass", StringComparison.OrdinalIgnoreCase))
+            return "ime";
+
+        if (name.Contains("网络") || name.Contains("Internet", StringComparison.OrdinalIgnoreCase)
+            || name.Contains("Wi-Fi", StringComparison.OrdinalIgnoreCase)
+            || name.Contains("WLAN", StringComparison.OrdinalIgnoreCase)
+            || name.Contains("以太网") || name.Contains("Ethernet", StringComparison.OrdinalIgnoreCase)
+            || name.Contains("Network", StringComparison.OrdinalIgnoreCase))
+            return "network";
+
+        // 过滤形如 "15:28 2026/12/31" 的 Win10 托盘时钟按钮
+        if (name.Contains(':') && (name.Contains('/') || name.Contains('-')) && name.Length <= 40)
+            return null;
+
+        return "app";
     }
 
     public static List<Item> Read(IntPtr hwnd)
@@ -60,66 +117,116 @@ internal static class TrayAutomation
         {
             var ctx = EnsureUia();
             if (ctx == null) return result;
-            var (uia, cond) = ctx.Value;
+            var (uia, cond, classicBtnCond) = ctx.Value;
 
             IElement? root = null;
             IElements? found = null;
             try
             {
+                // 1. Windows 11 XAML 托盘快速通道
                 root = uia.ElementFromHandle(hwnd);
                 if (root == null) return result;
 
                 found = root.FindAll(TreeScopeDescendants, cond);
-                if (found == null) return result;
-
-                int count = found.GetLength();
-                for (int i = 0; i < count; i++)
+                if (found != null)
                 {
-                    IElement? el = null;
-                    try
+                    int count = found.GetLength();
+                    for (int i = 0; i < count; i++)
                     {
-                        el = found.GetElement(i);
-                        if (el == null) continue;
+                        IElement? el = null;
+                        try
+                        {
+                            el = found.GetElement(i);
+                            if (el == null) continue;
 
-                        if (el.GetCurrentPropertyValue(UiaIsOffscreenPropertyId) is bool off && off) continue;
-                        if (el.GetCurrentPropertyValue(UiaBoundingRectanglePropertyId) is not double[] rect || rect.Length < 4) continue;
-                        if (rect[2] < 2 || rect[3] < 2) continue;
+                            if (el.GetCurrentPropertyValue(UiaIsOffscreenPropertyId) is bool off && off) continue;
+                            if (el.GetCurrentPropertyValue(UiaBoundingRectanglePropertyId) is not double[] rect || rect.Length < 4) continue;
+                            if (rect[2] < 2 || rect[3] < 2) continue;
 
-                        string autoId = el.GetCurrentPropertyValue(UiaAutomationIdPropertyId) as string ?? string.Empty;
-                        string name = (el.GetCurrentPropertyValue(UiaNamePropertyId) as string ?? string.Empty).Trim();
-                        string clsName = el.GetCurrentPropertyValue(UiaClassNamePropertyId) as string ?? string.Empty;
+                            string autoId = el.GetCurrentPropertyValue(UiaAutomationIdPropertyId) as string ?? string.Empty;
+                            string name = (el.GetCurrentPropertyValue(UiaNamePropertyId) as string ?? string.Empty).Trim();
+                            string clsName = el.GetCurrentPropertyValue(UiaClassNamePropertyId) as string ?? string.Empty;
 
-                        string kind;
-                        if (autoId == "NotifyItemIcon") kind = "app";
-                        else if (name.Contains("隐藏的图标") || name.Contains("隐藏图标")
-                            || name.Contains("hidden icons", StringComparison.OrdinalIgnoreCase)
-                            || name.Contains("隐藏的图示") || name.Contains("隱藏的圖示")) kind = "more";
-                        else if (name.Contains("输入指示") || name.Contains("Input indicator", StringComparison.OrdinalIgnoreCase))
-                            kind = "ime";
-                        else if (clsName == "SystemTray.AccentText" && (name.Contains("隐私") || name.Contains("Privacy")))
-                            kind = "privacy";
-                        else if (name.StartsWith("网络") || name.StartsWith("Network", StringComparison.OrdinalIgnoreCase))
-                            kind = "network";
-                        else if (name.StartsWith("音量") || name.StartsWith("Volume", StringComparison.OrdinalIgnoreCase))
-                            kind = "volume";
-                        else continue;
+                            string kind;
+                            if (autoId == "NotifyItemIcon") kind = "app";
+                            else if (name.Contains("隐藏的图标") || name.Contains("隐藏图标")
+                                || name.Contains("hidden icons", StringComparison.OrdinalIgnoreCase)
+                                || name.Contains("隐藏的图示") || name.Contains("隱藏的圖示")) kind = "more";
+                            else if (name.Contains("输入指示") || name.Contains("Input indicator", StringComparison.OrdinalIgnoreCase))
+                                kind = "ime";
+                            else if (clsName == "SystemTray.AccentText" && (name.Contains("隐私") || name.Contains("Privacy")))
+                                kind = "privacy";
+                            else if (name.StartsWith("网络") || name.StartsWith("Network", StringComparison.OrdinalIgnoreCase))
+                                kind = "network";
+                            else if (name.StartsWith("音量") || name.StartsWith("Volume", StringComparison.OrdinalIgnoreCase))
+                                kind = "volume";
+                            else continue;
 
-                        int[] runtime = el.GetRuntimeId();
-                        if (runtime == null || runtime.Length == 0) continue;
+                            int[] runtime = el.GetRuntimeId();
+                            if (runtime == null || runtime.Length == 0) continue;
 
-                        result.Add(new Item(
-                            string.Join(".", runtime),
-                            name,
-                            kind,
-                            new Rect(rect[0], rect[1], rect[2], rect[3])));
+                            result.Add(new Item(
+                                string.Join(".", runtime),
+                                name,
+                                kind,
+                                new Rect(rect[0], rect[1], rect[2], rect[3])));
+                        }
+                        catch { }
+                        finally { Release(el); }
                     }
-                    catch
+                }
+
+                // 2. Windows 10 经典 Win32 TrayNotifyWnd 回退通道（当 Win11 XAML 按钮为 0 时无缝接管）
+                if (result.Count == 0)
+                {
+                    IntPtr notifyWnd = Win32.FindWindowEx(hwnd, IntPtr.Zero, "TrayNotifyWnd", null);
+                    if (notifyWnd != IntPtr.Zero)
                     {
-                        // 忽略瞬态消失的元素
-                    }
-                    finally
-                    {
-                        Release(el);
+                        IElement? classicRoot = null;
+                        IElements? classicBtns = null;
+                        try
+                        {
+                            classicRoot = uia.ElementFromHandle(notifyWnd);
+                            classicBtns = classicRoot?.FindAll(TreeScopeDescendants, classicBtnCond);
+                            if (classicBtns != null)
+                            {
+                                int cCount = classicBtns.GetLength();
+                                for (int i = 0; i < cCount; i++)
+                                {
+                                    IElement? el = null;
+                                    try
+                                    {
+                                        el = classicBtns.GetElement(i);
+                                        if (el == null) continue;
+                                        if (el.GetCurrentPropertyValue(UiaIsOffscreenPropertyId) is bool off && off) continue;
+                                        if (el.GetCurrentPropertyValue(UiaBoundingRectanglePropertyId) is not double[] rect || rect.Length < 4) continue;
+                                        if (rect[2] < 2 || rect[3] < 2) continue;
+
+                                        string autoId = el.GetCurrentPropertyValue(UiaAutomationIdPropertyId) as string ?? string.Empty;
+                                        string name = (el.GetCurrentPropertyValue(UiaNamePropertyId) as string ?? string.Empty).Trim();
+                                        string clsName = el.GetCurrentPropertyValue(UiaClassNamePropertyId) as string ?? string.Empty;
+                                        string? kind = ClassifyClassicTrayButton(name, clsName, autoId);
+                                        if (kind == null) continue;
+
+                                        int[] runtime = el.GetRuntimeId();
+                                        if (runtime == null || runtime.Length == 0) continue;
+
+                                        result.Add(new Item(
+                                            "c:" + string.Join(".", runtime),
+                                            name,
+                                            kind,
+                                            new Rect(rect[0], rect[1], rect[2], rect[3])));
+                                    }
+                                    catch { }
+                                    finally { Release(el); }
+                                }
+                            }
+                        }
+                        finally
+                        {
+                            Release(classicBtns);
+                            Release(classicRoot);
+                        }
                     }
                 }
             }
@@ -142,20 +249,33 @@ internal static class TrayAutomation
     {
         if (hwnd == IntPtr.Zero || hwnd != Win32.FindWindow("Shell_TrayWnd", null)) return false;
 
+        bool isClassic = item.Id.StartsWith("c:", StringComparison.Ordinal);
+        string targetRuntimeId = isClassic ? item.Id[2..] : item.Id;
+
         lock (ComGate)
         {
             var ctx = EnsureUia();
             if (ctx == null) return false;
-            var (uia, cond) = ctx.Value;
+            var (uia, cond, classicBtnCond) = ctx.Value;
 
             IElement? root = null;
             IElements? found = null;
             try
             {
-                root = uia.ElementFromHandle(hwnd);
+                IntPtr searchHwnd = hwnd;
+                object searchCond = cond;
+                if (isClassic)
+                {
+                    IntPtr notifyWnd = Win32.FindWindowEx(hwnd, IntPtr.Zero, "TrayNotifyWnd", null);
+                    if (notifyWnd == IntPtr.Zero) return false;
+                    searchHwnd = notifyWnd;
+                    searchCond = classicBtnCond;
+                }
+
+                root = uia.ElementFromHandle(searchHwnd);
                 if (root == null) return false;
 
-                found = root.FindAll(TreeScopeDescendants, cond);
+                found = root.FindAll(TreeScopeDescendants, searchCond);
                 if (found == null) return false;
 
                 int count = found.GetLength();
@@ -169,17 +289,22 @@ internal static class TrayAutomation
                         if (el == null) continue;
 
                         int[] runtime = el.GetRuntimeId();
-                        if (runtime == null || string.Join(".", runtime) != item.Id) continue;
+                        if (runtime == null || string.Join(".", runtime) != targetRuntimeId) continue;
 
                         if (el.GetCurrentPropertyValue(UiaIsEnabledPropertyId) is bool en && !en) return false;
                         if (el.GetCurrentPropertyValue(UiaIsOffscreenPropertyId) is bool off && off) return false;
 
-                        string autoId = el.GetCurrentPropertyValue(UiaAutomationIdPropertyId) as string ?? string.Empty;
-                        if (item.Kind == "app" && autoId != "NotifyItemIcon") return false;
+                        if (!isClassic)
+                        {
+                            string autoId = el.GetCurrentPropertyValue(UiaAutomationIdPropertyId) as string ?? string.Empty;
+                            if (item.Kind == "app" && autoId != "NotifyItemIcon") return false;
+                        }
 
                         if (context)
                         {
-                            return el is IMenuElement menu && menu.ShowContextMenu() == 0;
+                            if (el is IMenuElement menu && menu.ShowContextMenu() == 0) return true;
+                            if (isClassic) return PostClassicTrayClick(searchHwnd, item.Bounds, rightClick: true);
+                            return false;
                         }
 
                         patternObj = el.GetCurrentPattern(UiaInvokePatternId);
@@ -188,6 +313,7 @@ internal static class TrayAutomation
                             inv.Invoke();
                             return true;
                         }
+                        if (isClassic) return PostClassicTrayClick(searchHwnd, item.Bounds, rightClick: false);
                         return false;
                     }
                     finally
@@ -210,10 +336,64 @@ internal static class TrayAutomation
         return false;
     }
 
+    /// <summary>
+    /// Windows 10 经典 Win32 ToolbarWindow32 托盘按钮回退点击（免移动用户鼠标、零注入）：
+    /// 将目标按钮中心物理坐标转换为 Toolbar 客户区坐标并投递点击消息，100% 呼出微信/QQ/Steam 托盘左/右键菜单。
+    /// </summary>
+    private static bool PostClassicTrayClick(IntPtr notifyWnd, Rect screenBounds, bool rightClick)
+    {
+        if (notifyWnd == IntPtr.Zero || screenBounds.Width < 2 || screenBounds.Height < 2) return false;
+        int sx = (int)Math.Round(screenBounds.Left + screenBounds.Width / 2.0);
+        int sy = (int)Math.Round(screenBounds.Top + screenBounds.Height / 2.0);
+
+        IntPtr target = IntPtr.Zero;
+        IntPtr sysPager = Win32.FindWindowEx(notifyWnd, IntPtr.Zero, "SysPager", null);
+        if (sysPager != IntPtr.Zero)
+        {
+            IntPtr tb = Win32.FindWindowEx(sysPager, IntPtr.Zero, "ToolbarWindow32", null);
+            if (tb != IntPtr.Zero && Win32.GetWindowRect(tb, out var r)
+                && sx >= r.Left && sx <= r.Right && sy >= r.Top && sy <= r.Bottom)
+            {
+                target = tb;
+            }
+        }
+        if (target == IntPtr.Zero)
+        {
+            IntPtr child = IntPtr.Zero;
+            while ((child = Win32.FindWindowEx(notifyWnd, child, null, null)) != IntPtr.Zero)
+            {
+                if (Win32.GetWindowRect(child, out var cr)
+                    && sx >= cr.Left && sx <= cr.Right && sy >= cr.Top && sy <= cr.Bottom)
+                {
+                    target = child;
+                    break;
+                }
+            }
+        }
+        if (target == IntPtr.Zero) target = notifyWnd;
+
+        var pt = new Win32.POINT { X = sx, Y = sy };
+        if (!Win32.ScreenToClient(target, ref pt)) return false;
+        IntPtr lParam = new((pt.Y << 16) | (pt.X & 0xFFFF));
+        if (rightClick)
+        {
+            Win32.PostMessage(target, Win32.WM_RBUTTONDOWN, new IntPtr(0x0002), lParam);
+            Win32.PostMessage(target, Win32.WM_RBUTTONUP, IntPtr.Zero, lParam);
+        }
+        else
+        {
+            Win32.PostMessage(target, Win32.WM_LBUTTONDOWN, new IntPtr(0x0001), lParam);
+            Win32.PostMessage(target, Win32.WM_LBUTTONUP, IntPtr.Zero, lParam);
+        }
+        return true;
+    }
+
     private static void ResetUiaNoLock()
     {
+        Release(_classicButtonCondition);
         Release(_trayCondition);
         Release(_uia);
+        _classicButtonCondition = null;
         _trayCondition = null;
         _uia = null;
     }

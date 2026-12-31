@@ -35,13 +35,40 @@ public partial class DockWindow : Window
     private readonly Action? _onExplorerRestarted;
     private readonly DispatcherTimer _refreshTimer;
     private uint _taskbarCreatedMsg;
+    private uint _shellHookMsg;
+    private bool _shellHookRegistered;
+
+    // 跨双屏共享的新消息闪烁窗口集合（由主屏零注入 RegisterShellHookWindow 驱动，0% 轮询 CPU 开销）
+    private static readonly object FlashLock = new();
+    private static readonly HashSet<IntPtr> FlashingHwnds = [];
+    private static event Action? AlertStateChanged;
+
+    private static readonly HashSet<string> MessagingGroupKeys = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "wechat", "qq", "wxwork", "dingtalk", "feishu", "discord", "telegram", "slack",
+        "wemail", "foxmail", "outlook", "teams", "thunderbird", "tim",
+    };
+
+    private DockPreviewPopup? _previewPopup;
+    private readonly DispatcherTimer _previewShowTimer;
+    private readonly DispatcherTimer _previewHideTimer;
+    private DispatcherTimer? _previewCloseRefreshTimer;
+    private DispatcherTimer? _activateRetryTimer;
+    private IntPtr _activateRetryTarget;
+    private int _activateRetryAttempts;
+    private DispatcherTimer? _postStartMenuGuardTimer;
+    private int _postStartMenuStep;
+    private int _pendingPreviewSlotIndex = -1;
+    private bool _isClosingPreviewOnRefresh;
     private readonly uint _selfPid = (uint)Environment.ProcessId;
     private readonly Dictionary<string, int> _runningOrder = new(StringComparer.OrdinalIgnoreCase);
     private int _runningOrderSeq;
     private readonly List<DockSlotRef> _slotRefs = [];
+    private readonly StringBuilder _sigBuilder = new(256);
     private string _lastStructureSig = string.Empty;
     private IntPtr _lastForegroundHwnd = IntPtr.Zero;
     private int _lastPhysX = int.MinValue, _lastPhysY = int.MinValue, _lastPhysW = -1, _lastPhysH = -1;
+    private int _barTopOffsetPhys;
     private long _lastDpiRefreshTick;
     private long _lastDockResizeTick;
     private long _shellWakeUntilTick;
@@ -50,16 +77,21 @@ public partial class DockWindow : Window
     private int _nonFullscreenStreak;
     internal static volatile bool IsPrimaryInFullscreenGame;
 
+    private double CurrentSlotSide => Math.Round(40 * Math.Clamp(_config.DockScale, 0.70, 1.65));
+    private double CurrentSlotPitch => CurrentSlotSide + 4;
+    private double CurrentMagnifyHeadroom => ComputeMagnifyHeadroom(_config.DockMagnifyEnabled, _config.DockScale, _config.DockMagnifyScale, _config.DockHoverLabelEnabled);
+
     // 共享运行窗口快照，避免主副双屏各自重复 EnumWindows（CPU 消耗直接减半）
     private static long _sharedEnumTick;
     private static List<RunningWindowInfo> _sharedRunning = [];
     private static readonly Dictionary<uint, string> SharedPidPathCache = new();
+    private static readonly Dictionary<uint, string> SharedPidNameCache = new();
 
-    private enum AppDragMode
+    internal enum AppDragMode
     {
         None = 0,
         ScrollPan = 1,
-        ReorderPin = 2,
+        ReorderSlot = 2,
     }
 
     private bool _appDragPointerDown;
@@ -67,49 +99,172 @@ public partial class DockWindow : Window
     private AppDragMode _appDragMode;
     private Point _appDragStartPoint;
     private double _appDragStartOffset;
-    private int _appDragPinnedIndex = -1;
-    private int _appDragTargetPinIndex = -1;
+    private int _appDragSlotIndex = -1;
+    private int _appDragTargetSlotIndex = -1;
+    private double _appDragSlotOriginCenterX;
     private long _suppressNextIconClickUntilTick;
+
+    /// <summary>
+    /// 纯逻辑判定底部 Dock 应用栏左键拖拽模式（供单元测试回归覆盖）：
+    /// 只要开启自由拖排且按在合法图标槽位上（且 >= 2 个图标），无论是否出现横向滚动条均优先进入图标拖排，
+    /// 绝不因 ScrollableWidth > 2 劫持锁死排序；仅在拖空白处或关闭拖排时进入横向滑轨滚动。
+    /// </summary>
+    internal static AppDragMode DecideAppDragMode(bool dragReorderEnabled, int slotIndex, int slotCount, double scrollableWidth)
+    {
+        if (dragReorderEnabled && slotIndex >= 0 && slotCount > 1)
+            return AppDragMode.ReorderSlot;
+        if (scrollableWidth > 4)
+            return AppDragMode.ScrollPan;
+        return AppDragMode.None;
+    }
 
     private sealed class DockSlotRef
     {
         public required Border Container { get; init; }
+        public required Image IconImage { get; init; }
         public Border? IndicatorDot { get; init; }
+        public Panel? IndicatorHost { get; init; }
+        public Border? AlertBadge { get; init; }
+        public required List<IntPtr> OrderedHwnds { get; init; }
         public required HashSet<IntPtr> Hwnds { get; init; }
+        public required List<(IntPtr Hwnd, string Title)> WindowItems { get; init; }
+        public required string DisplayLabel { get; init; }
+        public required ScaleTransform ScaleTx { get; init; }
+        public required TranslateTransform MoveTx { get; init; }
+        public double CurrentScale { get; set; } = 1.0;
+        public double CurrentShiftX { get; set; }
+        public double CurrentLiftY { get; set; }
+        public double CachedCenterX { get; set; }
         public bool IsForeground { get; set; }
+        public bool HasTitleUnreadHint { get; set; }
         public int PinnedIndex { get; init; } = -1;
+        public string GroupKey { get; init; } = string.Empty;
+        public string SlotOrderId { get; init; } = string.Empty;
+        public string RunningOrderKey { get; init; } = string.Empty;
+        public string RunningExePath { get; init; } = string.Empty;
+        public string RunningAppName { get; init; } = string.Empty;
+    }
+
+    /// <summary>
+    /// 纯逻辑判断是否应在悬停该应用图标时弹出多窗口实景缩略图预览（供单元测试覆盖）。
+    /// </summary>
+    internal static bool ShouldShowWindowPreview(string? previewMode, int windowCount)
+    {
+        if (windowCount <= 0) return false;
+        string mode = (previewMode ?? "multi").Trim().ToLowerInvariant();
+        return mode switch
+        {
+            "off" => false,
+            "all" => windowCount >= 1,
+            _ => windowCount >= 2,
+        };
+    }
+
+    /// <summary>
+    /// 纯逻辑识别通讯/邮件类后台窗口标题中的未读新消息标记（如 "(3)"、"[2]"、"新消息"、"条未读"，供单元测试覆盖）。
+    /// </summary>
+    internal static bool HasUnreadMessageTitleHint(string? groupKey, string? windowTitle)
+    {
+        if (string.IsNullOrWhiteSpace(groupKey) || string.IsNullOrWhiteSpace(windowTitle)) return false;
+        if (!MessagingGroupKeys.Contains(groupKey.Trim())) return false;
+
+        string t = windowTitle.Trim();
+        if (t.Contains("新消息", StringComparison.OrdinalIgnoreCase)
+            || t.Contains("条未读", StringComparison.OrdinalIgnoreCase)
+            || t.Contains("未读消息", StringComparison.OrdinalIgnoreCase))
+            return true;
+
+        // 匹配括号内的正整数未读计数：(3) / [12] / （2） / 【5】
+        for (int i = 0; i < t.Length - 2; i++)
+        {
+            char open = t[i];
+            char close = open switch
+            {
+                '(' => ')',
+                '[' => ']',
+                '（' => '）',
+                '【' => '】',
+                _ => '\0',
+            };
+            if (close == '\0') continue;
+
+            int j = i + 1;
+            int val = 0;
+            bool hasDigit = false;
+            while (j < t.Length && t[j] >= '0' && t[j] <= '9')
+            {
+                hasDigit = true;
+                val = Math.Min(9999, val * 10 + (t[j] - '0'));
+                j++;
+            }
+            if (hasDigit && val > 0 && j < t.Length && (t[j] == close || (t[j] == '+' && j + 1 < t.Length && t[j + 1] == close)))
+                return true;
+        }
+        return false;
     }
 
     private static readonly Dictionary<string, string> SharedLnkTargetKeyCache = new(StringComparer.OrdinalIgnoreCase);
 
+    private double _lastSampledBgLuminance = -1;
+    private bool _lastResolvedLightInk;
+    private long _lastBgSampleTick;
+
     /// <summary>
-    /// 纯矢量零高斯模糊文字配色方案（绝不使用触发 D3DCompiler/NVIDIA 驱动加载且放大发糊的 DropShadowEffect）：
-    /// 低透明度通透 Dock 使用亮白字 + 0.8px 矢量微阴影副本，70%~165% 任意放大始终锐利清晰且 0 GPU 占用。
+    /// 根据配色模式、玻璃透明度与背后像素亮度（合成亮度 + 迟滞防闪烁带）精准决定使用亮白字还是深墨字。
     /// </summary>
-    internal (Color Primary, Color Secondary, Color HoverBg, bool UseVectorShadow) GetDockInk(FenceWindow.GlassPalette palette)
+    internal static bool ResolveUseLightInk(
+        bool paletteIsDark,
+        double glassOpacity,
+        string? dockInkMode,
+        double sampledBgLuminance,
+        bool previousUseLight)
+        => GlassSurface.ResolveUseLightInk(paletteIsDark, glassOpacity, dockInkMode, sampledBgLuminance, previousUseLight);
+
+    /// <summary>
+    /// 纯矢量零高斯模糊文字配色方案（支持 0% 全透明无边框下按壁纸/窗口明暗自动切换深墨字或亮白字）：
+    /// - 亮背景（深墨字）：高对比深靛紫/炭蓝 + 柔和白晕描边，粉白二次元壁纸上清晰锐利；
+    /// - 暗背景（亮白字）：通透亮白 + 0.8px 深色微投影，深色窗口/暗壁纸上同样清晰。
+    /// </summary>
+    internal (Color Primary, Color Secondary, Color HoverBg, Color ShadowColor, Color DividerColor, bool UseLightInk) GetDockInk(FenceWindow.GlassPalette palette)
     {
-        bool useLightInk = palette.IsDark || _config.GlassOpacity < 0.52;
+        bool useLightInk = ResolveUseLightInk(
+            palette.IsDark,
+            _config.GlassOpacity,
+            _config.DockInkMode,
+            _lastSampledBgLuminance,
+            _lastResolvedLightInk);
+        _lastResolvedLightInk = useLightInk;
+
         if (useLightInk)
         {
             return (
-                Color.FromRgb(248, 251, 255),
-                Color.FromRgb(226, 235, 250),
+                Color.FromRgb(255, 255, 255),
+                Color.FromRgb(234, 240, 255),
                 Color.FromArgb(58, 255, 255, 255),
+                Color.FromArgb(FontStyleHelper.ResolveOutlineAlpha(_config.FontClarityMode, isDarkText: false), 8, 12, 22),
+                Color.FromArgb(88, 255, 255, 255),
                 true);
         }
+
+        // 亮壁纸/浅玻璃下的实心高对比深墨配色（绝不发灰发虚）
+        bool isSakura = string.Equals(_config.ThemePreset, "sakura", StringComparison.OrdinalIgnoreCase);
         return (
-            palette.TextPrimary,
-            palette.TextSecondary,
-            Color.FromArgb(92, 255, 255, 255),
+            isSakura ? Color.FromRgb(20, 12, 40) : Color.FromRgb(12, 18, 34),
+            isSakura ? Color.FromRgb(42, 30, 72) : Color.FromRgb(34, 46, 70),
+            Color.FromArgb(46, 36, 28, 64),
+            Color.FromArgb(FontStyleHelper.ResolveOutlineAlpha(_config.FontClarityMode, isDarkText: true), 255, 255, 255),
+            Color.FromArgb(78, 36, 26, 62),
             false);
     }
 
     private sealed class RunningWindowInfo
     {
         public IntPtr Hwnd { get; init; }
+        public uint Pid { get; init; }
         public string Title { get; init; } = string.Empty;
         public string ExePath { get; init; } = string.Empty;
         public string ProcessKey { get; init; } = string.Empty;
+        public string GroupKey { get; init; } = string.Empty;
         public bool IsForeground { get; init; }
     }
 
@@ -143,6 +298,22 @@ public partial class DockWindow : Window
         _refreshTimer.Tick += (_, _) => RefreshTick();
         _refreshTimer.Start();
 
+        _previewShowTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(210) };
+        _previewShowTimer.Tick += (_, _) =>
+        {
+            _previewShowTimer.Stop();
+            ShowPreviewForSlotIndex(_pendingPreviewSlotIndex);
+        };
+        _previewHideTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(220) };
+        _previewHideTimer.Tick += (_, _) =>
+        {
+            _previewHideTimer.Stop();
+            if (_previewPopup != null && _previewPopup.IsMouseOver) return;
+            if (_dockPointerInside && _pendingPreviewSlotIndex >= 0) return;
+            HidePreviewPopupImmediate();
+        };
+        AlertStateChanged += OnGlobalAlertStateChanged;
+
         DpiChanged += (_, e) =>
         {
             // 仅在 DPI 实际发生明显变化且距上次超过 1.5 秒时轻刷新，彻底根除 WM_DPICHANGED 死循环
@@ -153,6 +324,8 @@ public partial class DockWindow : Window
             _lastPhysW = -1;
             Dispatcher.BeginInvoke(() => ResizeAndReposition());
         };
+        // 按当前主题深浅初始化明暗字色，避免浅色主题首次进入灰阶迟滞带时误显示白字看不清
+        _lastResolvedLightInk = FenceWindow.GetThemePalette(_config.ThemePreset).IsDark;
         ApplyVisualStyle(rebuildItems: true);
     }
 
@@ -176,6 +349,8 @@ public partial class DockWindow : Window
         if (_isPrimary)
         {
             _taskbarCreatedMsg = Win32.RegisterWindowMessage("TaskbarCreated");
+            _shellHookMsg = Win32.RegisterWindowMessage("SHELLHOOK");
+            _shellHookRegistered = Win32.RegisterShellHookWindow(hwnd);
             HwndSource.FromHwnd(hwnd)?.AddHook(DockWndProc);
         }
         ResizeAndReposition(force: true);
@@ -187,38 +362,235 @@ public partial class DockWindow : Window
         {
             Dispatcher.BeginInvoke(() => _onExplorerRestarted?.Invoke());
         }
+        else if (_shellHookMsg != 0 && (uint)msg == _shellHookMsg && lParam != IntPtr.Zero)
+        {
+            int code = unchecked((int)wParam.ToInt64());
+            if (code == Win32.HSHELL_FLASH)
+            {
+                // 任何后台应用调用 FlashWindow/FlashWindowEx 来新消息时，0ms 点亮 Dock 应用右上角红点！
+                if (Win32.GetForegroundWindow() != lParam)
+                {
+                    bool added;
+                    lock (FlashLock) added = FlashingHwnds.Add(lParam);
+                    if (added) AlertStateChanged?.Invoke();
+                }
+            }
+            else if (code == Win32.HSHELL_WINDOWDESTROYED)
+            {
+                bool removed;
+                lock (FlashLock) removed = FlashingHwnds.Remove(lParam);
+                if (removed) AlertStateChanged?.Invoke();
+            }
+        }
         return IntPtr.Zero;
+    }
+
+    private void OnGlobalAlertStateChanged()
+    {
+        if (_closed) return;
+        if (Dispatcher.CheckAccess()) UpdateAlertBadgesInPlace();
+        else Dispatcher.BeginInvoke(UpdateAlertBadgesInPlace);
+    }
+
+    private static void ClearFlashingForHwnds(IntPtr primaryHwnd, IEnumerable<IntPtr>? groupHwnds = null)
+    {
+        bool changed = false;
+        lock (FlashLock)
+        {
+            if (primaryHwnd != IntPtr.Zero) changed |= FlashingHwnds.Remove(primaryHwnd);
+            if (groupHwnds != null)
+            {
+                foreach (var h in groupHwnds) changed |= FlashingHwnds.Remove(h);
+            }
+        }
+        if (changed) AlertStateChanged?.Invoke();
+    }
+
+    private bool HasFlashingHwnd(HashSet<IntPtr> hwnds)
+    {
+        if (hwnds.Count == 0) return false;
+        lock (FlashLock)
+        {
+            if (FlashingHwnds.Count == 0) return false;
+            foreach (var h in hwnds)
+            {
+                if (FlashingHwnds.Contains(h)) return true;
+            }
+        }
+        return false;
+    }
+
+    private void UpdateAlertBadgesInPlace()
+    {
+        bool enabled = _config.DockMessageBadgeEnabled;
+        foreach (var slot in _slotRefs)
+        {
+            if (slot.AlertBadge == null) continue;
+            bool show = enabled && !slot.IsForeground && (slot.HasTitleUnreadHint || HasFlashingHwnd(slot.Hwnds));
+            var vis = show ? Visibility.Visible : Visibility.Collapsed;
+            if (slot.AlertBadge.Visibility != vis)
+                slot.AlertBadge.Visibility = vis;
+        }
+    }
+
+    private void SchedulePreviewForSlot(DockSlotRef slot)
+    {
+        _previewHideTimer.Stop();
+        int idx = _slotRefs.IndexOf(slot);
+        if (idx < 0 || _appDragMoved || !ShouldShowWindowPreview(_config.DockWindowPreviewMode, slot.OrderedHwnds.Count))
+        {
+            _pendingPreviewSlotIndex = -1;
+            _previewShowTimer.Stop();
+            if (_previewPopup?.Visibility == Visibility.Visible)
+                _previewHideTimer.Start();
+            return;
+        }
+
+        _pendingPreviewSlotIndex = idx;
+        if (_previewPopup != null && _previewPopup.Visibility == Visibility.Visible)
+        {
+            if (!string.Equals(_previewPopup.CurrentSlotKey, slot.SlotOrderId, StringComparison.OrdinalIgnoreCase))
+            {
+                ShowPreviewForSlotIndex(idx);
+            }
+            return;
+        }
+        _previewShowTimer.Stop();
+        _previewShowTimer.Start();
+    }
+
+    private void ScheduleHidePreview()
+    {
+        _previewShowTimer.Stop();
+        _pendingPreviewSlotIndex = -1;
+        if (_previewPopup != null && _previewPopup.Visibility == Visibility.Visible)
+        {
+            _previewHideTimer.Stop();
+            _previewHideTimer.Start();
+        }
+    }
+
+    internal void HidePreviewPopupImmediate()
+    {
+        _previewShowTimer.Stop();
+        _previewHideTimer.Stop();
+        _pendingPreviewSlotIndex = -1;
+        _previewPopup?.HideAndCleanup();
+    }
+
+    internal bool IsPreviewPopupVisible => _previewPopup != null && _previewPopup.Visibility == Visibility.Visible;
+
+    private void ShowPreviewForSlotIndex(int slotIndex)
+    {
+        if (_closed || Visibility != Visibility.Visible || _appDragMoved) return;
+        if (slotIndex < 0 || slotIndex >= _slotRefs.Count) return;
+
+        var slot = _slotRefs[slotIndex];
+        if (!ShouldShowWindowPreview(_config.DockWindowPreviewMode, slot.OrderedHwnds.Count)) return;
+        var screen = ResolveTargetScreen();
+        if (screen == null) return;
+
+        IntPtr fg = Win32.GetForegroundWindow();
+        var items = new List<DockPreviewPopup.PreviewWindowItem>(slot.OrderedHwnds.Count);
+        foreach (var h in slot.OrderedHwnds)
+        {
+            if (!Win32.IsWindow(h)) continue;
+            string liveTitle = Win32.GetWindowTextFast(h);
+            if (string.IsNullOrWhiteSpace(liveTitle))
+                liveTitle = slot.WindowItems.FirstOrDefault(w => w.Hwnd == h).Title;
+            if (string.IsNullOrWhiteSpace(liveTitle))
+                liveTitle = slot.DisplayLabel;
+            items.Add(new DockPreviewPopup.PreviewWindowItem
+            {
+                Hwnd = h,
+                Title = liveTitle,
+                Icon = slot.IconImage.Source,
+                IsForeground = h == fg,
+            });
+        }
+        if (items.Count == 0) return;
+
+        _previewPopup ??= new DockPreviewPopup(
+            onActivateWindow: targetHwnd =>
+            {
+                ClearFlashingForHwnds(targetHwnd);
+                ActivateTargetReliable(targetHwnd);
+            },
+            onCloseWindow: targetHwnd =>
+            {
+                Win32.PostMessage(targetHwnd, Win32.WM_CLOSE, IntPtr.Zero, IntPtr.Zero);
+                _isClosingPreviewOnRefresh = true;
+                if (_previewCloseRefreshTimer == null)
+                {
+                    _previewCloseRefreshTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(220) };
+                    _previewCloseRefreshTimer.Tick += (_, _) =>
+                    {
+                        _previewCloseRefreshTimer.Stop();
+                        if (_closed) return;
+                        _lastStructureSig = string.Empty;
+                        ForceRefresh();
+                        if (_isClosingPreviewOnRefresh && _previewPopup != null && _previewPopup.Visibility == Visibility.Visible)
+                        {
+                            var sameSlot = _slotRefs.FindIndex(s => s.SlotOrderId.Equals(_previewPopup.CurrentSlotKey, StringComparison.OrdinalIgnoreCase));
+                            if (sameSlot >= 0 && ShouldShowWindowPreview(_config.DockWindowPreviewMode, _slotRefs[sameSlot].OrderedHwnds.Count))
+                                ShowPreviewForSlotIndex(sameSlot);
+                            else
+                                HidePreviewPopupImmediate();
+                        }
+                        _isClosingPreviewOnRefresh = false;
+                    };
+                }
+                _previewCloseRefreshTimer.Stop();
+                _previewCloseRefreshTimer.Start();
+            },
+            onMouseLeftPopup: ScheduleHidePreview);
+
+        // 计算图标中心点与 Dock 顶部在屏幕上的物理像素坐标
+        Point iconCenterScreen;
+        try
+        {
+            iconCenterScreen = slot.Container.PointToScreen(new Point(slot.Container.ActualWidth * 0.5, 0));
+        }
+        catch
+        {
+            return;
+        }
+
+        int anchorX = (int)Math.Round(iconCenterScreen.X);
+        int anchorTopY = _lastPhysY + _barTopOffsetPhys;
+        bool darkSurface = _lastResolvedLightInk || FenceWindow.GetThemePalette(_config.ThemePreset).IsDark;
+
+        // 浮窗弹出时立即隐藏单行胶囊标签避免重叠
+        HoverLabelPill.Opacity = 0;
+        HoverLabelPill.Visibility = Visibility.Collapsed;
+
+        _previewPopup.ShowPreviews(
+            slot.SlotOrderId,
+            items,
+            anchorX,
+            anchorTopY,
+            screen,
+            darkSurface,
+            FontStyleHelper.GetFontFamily(_config.FontPreset, preferLatinDigits: false));
     }
 
     public void ApplyVisualStyle(bool rebuildItems = false)
     {
         var palette = FenceWindow.GetThemePalette(_config.ThemePreset);
-        GlassSurface.Apply(DockBorder, _config, palette, Color.FromRgb(182, 206, 255));
-        var ink = GetDockInk(palette);
-        var primaryBrush = new SolidColorBrush(ink.Primary);
-        var secondaryBrush = new SolidColorBrush(ink.Secondary);
-        var dividerBrush = new SolidColorBrush(palette.DividerColor);
-        primaryBrush.Freeze();
-        secondaryBrush.Freeze();
-        dividerBrush.Freeze();
+        var accent = Color.FromRgb(182, 206, 255);
+        GlassSurface.Apply(DockGlassBackdrop, _config, palette, accent);
+        GlassSurface.Apply(LeftIslandBg, _config, palette, accent);
+        GlassSurface.Apply(CenterIslandBg, _config, palette, accent);
+        GlassSurface.Apply(RightIslandBg, _config, palette, accent);
+        ApplySplitIslandMode();
+        ApplyDockMetricScale(Math.Clamp(_config.DockScale, 0.70, 1.65));
+        ApplyInkBrushes(palette, redrawTray: true);
+        UpdateMonitorRefreshRate(_currentMonitorHz);
 
-        ClockTimeText.Foreground = primaryBrush;
-        ClockDateText.Foreground = secondaryBrush;
-        var shadowVis = ink.UseVectorShadow ? Visibility.Visible : Visibility.Collapsed;
-        ClockTimeShadow.Visibility = shadowVis;
-        ClockDateShadow.Visibility = shadowVis;
-        QuickSettingsBtn.Foreground = primaryBrush;
-        SettingsBtn.Foreground = primaryBrush;
-        ScrollLeftBtn.Foreground = primaryBrush;
-        ScrollRightBtn.Foreground = primaryBrush;
-        DividerLeft.Background = dividerBrush;
-        DividerRight.Background = dividerBrush;
+        if (!AnyDockAnimationEnabled) StopMagnifyLoopImmediate();
+        if (_config.DockWindowPreviewMode == "off") HidePreviewPopupImmediate();
+        UpdateAlertBadgesInPlace();
 
-        DockItemsHost.LayoutTransform = Math.Abs(_config.DockScale - 1) < 0.001
-            ? Transform.Identity
-            : new ScaleTransform(_config.DockScale, _config.DockScale);
-
-        DrawTray();
         if (rebuildItems)
         {
             _lastStructureSig = string.Empty;
@@ -230,55 +602,299 @@ public partial class DockWindow : Window
         }
     }
 
+    /// <summary>
+    /// 切换「整条一体 Dock」与「三岛独立悬浮（左开始岛 · 中应用岛 · 右状态岛）」视觉结构及左右块独立显隐。
+    /// </summary>
+    private void ApplySplitIslandMode()
+    {
+        bool split = _config.DockSplitIslands;
+        bool showLeft = _config.DockShowLeftIsland;
+        bool showRight = _config.DockShowRightIsland;
+        double gap = Math.Clamp(_config.DockIslandGap, 4, 36);
+
+        DockLeftHost.Visibility = showLeft ? Visibility.Visible : Visibility.Collapsed;
+        DockRightHost.Visibility = showRight ? Visibility.Visible : Visibility.Collapsed;
+
+        // 三岛模式：隐藏整条大底板与内部竖线，三块各自亮出独立圆角液态胶囊，岛间透出壁纸并 100% 鼠标穿透
+        DockGlassBackdrop.Visibility = split ? Visibility.Collapsed : Visibility.Visible;
+        DockHitBackdrop.Visibility = split ? Visibility.Collapsed : Visibility.Visible;
+        LeftIslandBg.Visibility = (split && showLeft) ? Visibility.Visible : Visibility.Collapsed;
+        CenterIslandBg.Visibility = split ? Visibility.Visible : Visibility.Collapsed;
+        RightIslandBg.Visibility = (split && showRight) ? Visibility.Visible : Visibility.Collapsed;
+
+        DividerLeft.Visibility = split ? Visibility.Collapsed : Visibility.Visible;
+        DividerRight.Visibility = split ? Visibility.Collapsed : Visibility.Visible;
+
+        DockLeftGroup.Margin = split ? new Thickness(6, 0, 2, 0) : new Thickness(0);
+        DockRightGroup.Margin = split ? new Thickness(8, 0, 8, 0) : new Thickness(0);
+        DockLeftHost.Margin = (split && showLeft) ? new Thickness(0, 0, gap, 0) : new Thickness(0);
+        DockRightHost.Margin = (split && showRight) ? new Thickness(gap, 0, 0, 0) : new Thickness(0);
+    }
+
+    /// <summary>
+    /// 原生整数像素尺寸缩放（彻底替代 LayoutTransform.ScaleTransform）：
+    /// 无论 Dock 缩放到 70% / 95% / 100% / 165%，所有文字与图标均 1:1 严格对齐像素网格，彻底告别拉伸模糊与锯齿。
+    /// </summary>
+    private void ApplyDockMetricScale(double scale)
+    {
+        double s = Math.Clamp(scale, 0.70, 1.65);
+        double startSide = Math.Round(36 * s);
+        StartBtn.Width = startSide;
+        StartBtn.Height = startSide;
+        StartBtn.Padding = new Thickness(Math.Max(5, Math.Round(9 * s)));
+
+        double divH = Math.Round(22 * s);
+        DividerLeft.Height = divH;
+        DividerRight.Height = divH;
+
+        double navH = Math.Round(34 * s);
+        ScrollLeftBtn.Height = navH;
+        ScrollRightBtn.Height = navH;
+
+        QuickSettingsBtn.Width = Math.Round(32 * s);
+        QuickSettingsBtn.Height = navH;
+        QuickSettingsBtn.Padding = new Thickness(Math.Max(4, Math.Round(8 * s)));
+        ClockHitArea.MinWidth = Math.Round(48 * s);
+        SettingsBtn.Width = Math.Round(32 * s);
+        SettingsBtn.Height = Math.Round(32 * s);
+        SettingsBtn.Padding = new Thickness(Math.Max(4, Math.Round(8 * s)));
+        ShowDesktopBtn.Width = Math.Round(16 * s);
+        ShowDesktopBtn.Height = Math.Round(32 * s);
+
+        // 时钟字号严格四舍五入为整数 DIP，在 Display 模式下笔画边缘精准落入物理像素格
+        double timeFont = Math.Clamp(Math.Round(13 * s), 10, 22);
+        double dateFont = Math.Clamp(Math.Round(11 * s), 9, 18);
+        var uiFam = FontStyleHelper.GetFontFamily(_config.FontPreset, preferLatinDigits: false);
+        var clockFam = FontStyleHelper.GetFontFamily(_config.FontPreset, preferLatinDigits: true);
+        var timeWeight = FontStyleHelper.ResolvePrimaryWeight(_config.FontPreset, _config.FontClarityMode);
+        var dateWeight = FontStyleHelper.ResolveSecondaryWeight(_config.FontPreset, _config.FontClarityMode);
+
+        FontFamily = uiFam;
+        HoverLabelText.FontFamily = uiFam;
+        HoverLabelText.FontWeight = timeWeight;
+
+        foreach (var tb in new[] { ClockTimeText, ClockTimeShadow, ClockTimeOutlineL, ClockTimeOutlineR, ClockTimeOutlineT })
+        {
+            tb.FontFamily = clockFam;
+            tb.FontSize = timeFont;
+            tb.FontWeight = timeWeight;
+        }
+        foreach (var tb in new[] { ClockDateText, ClockDateShadow, ClockDateOutlineL, ClockDateOutlineR, ClockDateOutlineT })
+        {
+            tb.FontFamily = clockFam;
+            tb.FontSize = dateFont;
+            tb.FontWeight = dateWeight;
+        }
+
+        double slotSide = Math.Round(40 * s);
+        double iconSide = Math.Round(IconSide * s);
+        foreach (var slot in _slotRefs)
+        {
+            slot.Container.Width = slotSide;
+            slot.Container.Height = slotSide;
+            slot.IconImage.Width = iconSide;
+            slot.IconImage.Height = iconSide;
+        }
+    }
+
+    private void ApplyInkBrushes(FenceWindow.GlassPalette palette, bool redrawTray)
+    {
+        var ink = GetDockInk(palette);
+        var primaryBrush = new SolidColorBrush(ink.Primary);
+        var secondaryBrush = new SolidColorBrush(ink.Secondary);
+        var shadowBrush = new SolidColorBrush(ink.ShadowColor);
+        var dividerBrush = new SolidColorBrush(ink.DividerColor);
+        primaryBrush.Freeze();
+        secondaryBrush.Freeze();
+        shadowBrush.Freeze();
+        dividerBrush.Freeze();
+
+        ClockTimeText.Foreground = primaryBrush;
+        ClockDateText.Foreground = secondaryBrush;
+        foreach (var tb in new[] { ClockTimeShadow, ClockTimeOutlineL, ClockTimeOutlineR, ClockTimeOutlineT,
+            ClockDateShadow, ClockDateOutlineL, ClockDateOutlineR, ClockDateOutlineT })
+        {
+            tb.Foreground = shadowBrush;
+        }
+
+        string clarity = FontStyleHelper.NormalizeClarityMode(_config.FontClarityMode);
+        var fourWayVis = clarity == "outline" ? Visibility.Visible : Visibility.Collapsed;
+        var bottomShadowVis = clarity == "outline"
+            || (clarity == "crisp" && _config.GlassOpacity < 0.45)
+            || (clarity == "clean" && _config.GlassOpacity < 0.18)
+            ? Visibility.Visible
+            : Visibility.Collapsed;
+
+        ClockTimeOutlineL.Visibility = fourWayVis;
+        ClockTimeOutlineR.Visibility = fourWayVis;
+        ClockTimeOutlineT.Visibility = fourWayVis;
+        ClockDateOutlineL.Visibility = fourWayVis;
+        ClockDateOutlineR.Visibility = fourWayVis;
+        ClockDateOutlineT.Visibility = fourWayVis;
+        ClockTimeShadow.Visibility = bottomShadowVis;
+        ClockDateShadow.Visibility = bottomShadowVis;
+
+        QuickSettingsBtn.Foreground = primaryBrush;
+        SettingsBtn.Foreground = primaryBrush;
+        ShowDesktopBtn.Foreground = primaryBrush;
+        ScrollLeftBtn.Foreground = primaryBrush;
+        ScrollRightBtn.Foreground = primaryBrush;
+        DividerLeft.Background = dividerBrush;
+        DividerRight.Background = dividerBrush;
+        ApplyHoverPillTheme(ink.UseLightInk);
+
+        if (redrawTray) DrawTray();
+    }
+
+    /// <summary>
+    /// 在 0%~48% 通透玻璃 + auto 模式下，每 1.5s 采样 Dock 玻璃底板正上方 6px 处背景亮度，
+    /// 浅色壁纸/白网页自动切深墨字，黑窗口/暗壁纸自动切亮白字（单次 < 0.15ms，零闪烁）。
+    /// </summary>
+    private void SampleAdaptiveInkIfNeeded(Forms.Screen screen, bool forceSample = false)
+    {
+        if (Visibility != Visibility.Visible || _lastPhysW <= 0 || _lastPhysH <= 0) return;
+        if (!string.Equals(_config.DockInkMode, "auto", StringComparison.OrdinalIgnoreCase)) return;
+        if (_config.GlassOpacity >= 0.48) return;
+
+        long now = Environment.TickCount64;
+        if (!forceSample && now - _lastBgSampleTick < 2500) return;
+        _lastBgSampleTick = now;
+
+        int sampleW = Math.Clamp(_lastPhysW / 3, 60, 220);
+        int rightX = Math.Clamp(_lastPhysX + _lastPhysW - sampleW - 8, screen.Bounds.Left + 2, screen.Bounds.Right - sampleW - 2);
+        int leftX = Math.Clamp(_lastPhysX + 8, screen.Bounds.Left + 2, screen.Bounds.Right - sampleW - 2);
+        int barTopPhys = _lastPhysY + _barTopOffsetPhys;
+        int sampleY = Math.Max(screen.Bounds.Top + 2, barTopPhys - 6);
+        // 双区采样（时钟侧 70% + 左侧 30%），既贴合时钟/托盘实际底色又避免单个深色元素误触发白字
+        double lumR = Win32.SampleScreenLuminance(rightX, sampleY, sampleW);
+        double lumL = Win32.SampleScreenLuminance(leftX, sampleY, sampleW);
+        double lum = (lumR >= 0 && lumL >= 0) ? (lumR * 0.7 + lumL * 0.3) : (lumR >= 0 ? lumR : lumL);
+        if (lum < 0) return;
+
+        bool prev = _lastResolvedLightInk;
+        _lastSampledBgLuminance = lum;
+        var palette = FenceWindow.GetThemePalette(_config.ThemePreset);
+        bool next = ResolveUseLightInk(palette.IsDark, _config.GlassOpacity, _config.DockInkMode, lum, prev);
+        if (next != prev)
+        {
+            ApplyInkBrushes(palette, redrawTray: true);
+            UpdateActiveHighlightInPlace(_lastForegroundHwnd);
+        }
+    }
+
     public void ResizeAndReposition(bool force = false)
     {
         var screen = ResolveTargetScreen();
         if (screen == null) return;
 
         var (sx, sy) = Win32.GetMonitorDpiScale(screen.Bounds.Left + 32, screen.Bounds.Top + 32);
+        UpdateMonitorRefreshRate(Win32.GetMonitorRefreshRate(screen.DeviceName));
         double screenW = screen.Bounds.Width / sx;
         bool barHidden = _isPrimary ? TrayLayout.Merged : TrayLayout.IsSecondaryMerged;
         int bottomPhys = barHidden ? screen.Bounds.Bottom : screen.WorkingArea.Bottom;
 
         double scale = Math.Clamp(_config.DockScale, 0.70, 1.65);
+        double headroom = CurrentMagnifyHeadroom;
+        bool split = _config.DockSplitIslands;
+        bool showLeft = _config.DockShowLeftIsland;
+        bool showRight = _config.DockShowRightIsland;
+
+        // 全高直通布局：AppScroll 直接拥有 barH + headroom 完整高度，不再依赖负 Margin，彻底杜绝 ScrollContentPresenter 裁剪跃起图标；
+        // 给 AppsPanel 两侧留出充裕呼吸余量（三岛模式额外留 6px 胶囊内边距）
+        double sidePad = (_config.DockMagnifyEnabled
+            ? Math.Round(CurrentSlotSide * (Math.Clamp(_config.DockMagnifyScale, 1.15, 1.65) - 1.0) * 0.65) + 4
+            : 0) + (split ? 6 : 0);
+        DockLeftHost.Height = double.NaN;
+        DockLeftGroup.Height = double.NaN;
+        DockRightHost.Height = double.NaN;
+        DockRightGroup.Height = double.NaN;
+        AppsPanel.Margin = new Thickness(sidePad, 0, sidePad, 0);
+
         var free = new Size(double.PositiveInfinity, double.PositiveInfinity);
         AppScroll.MaxWidth = double.PositiveInfinity;
-        DockLeftGroup.Measure(free);
+        if (showLeft) DockLeftHost.Measure(free);
         AppsPanel.Measure(free);
-        DockRightGroup.Measure(free);
+        if (showRight) DockRightHost.Measure(free);
 
-        double leftUnscaledW = DockLeftGroup.DesiredSize.Width;
-        double appsUnscaledW = AppsPanel.DesiredSize.Width;
-        double rightUnscaledW = DockRightGroup.DesiredSize.Width;
-        double sideControlsUnscaled = leftUnscaledW + rightUnscaledW;
-        const double chromePadX = 20; // Border Padding(8+8) + BorderThickness(1+1) + 余量(2)
+        // 所有内部元素已按真实整数像素缩放，因此传入 ComputeDockWidthLayout 时 scale 传 1.0
+        double leftW = showLeft ? DockLeftHost.DesiredSize.Width : 0;
+        double appsW = AppsPanel.DesiredSize.Width;
+        double rightW = showRight ? DockRightHost.DesiredSize.Width : 0;
+        double sideControlsW = leftW + rightW;
+        // 相比 DockItemsHost 左右 18px 边距留足 10px 缓冲余量，彻底避免自动宽度下因时钟/DPI 舍入触发假滚动条
+        const double chromePadX = 28;
 
         var (targetW, appScrollMaxW) = ComputeDockWidthLayout(
             screenW,
-            scale,
+            scale: 1.0,
             _config.DockCustomWidth,
-            sideControlsUnscaled,
-            appsUnscaledW,
+            sideControlsW,
+            appsW,
             chromePadX);
 
         // 若缩窄导致应用图标溢出，为左右微型 ‹ › 翻页箭头预留出宽裕空间，绝不挤爆外框
-        bool willOverflow = appsUnscaledW > appScrollMaxW + 2;
-        double effectiveAppMaxW = willOverflow ? Math.Max(44, appScrollMaxW - 36) : appScrollMaxW;
+        bool willOverflow = appsW > appScrollMaxW + 2;
+        double effectiveAppMaxW = willOverflow ? Math.Max(CurrentSlotPitch, appScrollMaxW - 36) : appScrollMaxW;
         AppScroll.MaxWidth = effectiveAppMaxW;
-        DockItemsHost.Measure(new Size(Math.Max(120, targetW - chromePadX), double.PositiveInfinity));
 
-        double contentH = Math.Max(DockLeftGroup.DesiredSize.Height,
-            Math.Max(AppsPanel.DesiredSize.Height, DockRightGroup.DesiredSize.Height)) * scale;
-        double targetH = Math.Max(Math.Ceiling(50 * scale), Math.Ceiling(contentH + 10));
+        double leftH = showLeft ? DockLeftGroup.DesiredSize.Height : 0;
+        double rightH = showRight ? DockRightGroup.DesiredSize.Height : 0;
+        double contentH = Math.Max(leftH, Math.Max(CurrentSlotSide, rightH));
+        double barH = Math.Max(Math.Ceiling(50 * scale), Math.Ceiling(contentH + 10));
+        double targetH = barH + headroom;
 
-        // 贴底且拉满整屏时自动收小圆角，视觉更干净利落；居中悬浮态保持圆润胶囊
-        bool fullWidthDocked = targetW >= screenW - 10 && _config.DockBottomMargin <= 1;
-        DockBorder.CornerRadius = fullWidthDocked ? new CornerRadius(6, 6, 0, 0) : new CornerRadius(8);
+        // 应用中间应用图标栏的水平对齐方式（居中 / 靠左 / 靠右）与自由水平偏移（安全钳制绝不越出可用空闲区）
+        string align = (_config.DockAppsAlignment ?? "center").Trim().ToLowerInvariant();
+        AppStripHost.HorizontalAlignment = align switch
+        {
+            "left" => HorizontalAlignment.Left,
+            "right" => HorizontalAlignment.Right,
+            _ => HorizontalAlignment.Center,
+        };
+        double freeSpace = Math.Max(0, appScrollMaxW - appsW);
+        double clampedOffset = align switch
+        {
+            "left" => Math.Clamp(_config.DockAppsOffsetX, 0, freeSpace),
+            "right" => Math.Clamp(_config.DockAppsOffsetX, -freeSpace, 0),
+            _ => Math.Clamp(_config.DockAppsOffsetX, -freeSpace * 0.5, freeSpace * 0.5),
+        };
+        AppStripHost.Margin = Math.Abs(clampedOffset) >= 0.5
+            ? new Thickness(clampedOffset > 0 ? clampedOffset : 0, 0, clampedOffset < 0 ? -clampedOffset : 0, 0)
+            : new Thickness(0);
+
+        // 让左右两段与中岛底板严格贴底并同高，上方享受全量 headroom 净空！
+        DockBorder.Height = barH;
+        DockLeftHost.Height = barH;
+        DockLeftGroup.Height = barH;
+        CenterIslandBg.Height = barH;
+        DockRightHost.Height = barH;
+        DockRightGroup.Height = barH;
+        double appBottomPad = Math.Max(0, Math.Floor((barH - CurrentSlotSide) * 0.5));
+        AppsPanel.Margin = new Thickness(sidePad, 0, sidePad, appBottomPad);
+        double navBottomPad = Math.Max(0, Math.Floor((barH - ScrollLeftBtn.Height) * 0.5));
+        ScrollLeftBtn.Margin = new Thickness(0, 0, 2, navBottomPad);
+        ScrollRightBtn.Margin = new Thickness(2, 0, 0, navBottomPad);
+        DockItemsHost.Measure(new Size(Math.Max(120, targetW - chromePadX), targetH));
+
+        double maxLiftOffset = _config.DockMagnifyEnabled
+            ? Math.Round(CurrentSlotSide * (Math.Clamp(_config.DockMagnifyScale, 1.15, 1.65) - 1.0) + CurrentSlotSide * 0.24)
+            : 0;
+        HoverLabelPill.Margin = new Thickness(0, 0, 0, appBottomPad + CurrentSlotSide + maxLiftOffset + 8);
+
+        // 贴底且拉满整屏时自动收小圆角；三岛悬浮模式保持精致胶囊圆角
+        bool fullWidthDocked = !split && targetW >= screenW - 10 && _config.DockBottomMargin <= 1;
+        var radius = fullWidthDocked ? new CornerRadius(6, 6, 0, 0) : new CornerRadius(10);
+        DockGlassBackdrop.CornerRadius = radius;
+        DockHitBackdrop.CornerRadius = radius;
+        LeftIslandBg.CornerRadius = new CornerRadius(10);
+        CenterIslandBg.CornerRadius = new CornerRadius(10);
+        RightIslandBg.CornerRadius = new CornerRadius(10);
 
         int physW = (int)Math.Round(targetW * sx);
         int physH = (int)Math.Round(targetH * sy);
         int physX = screen.Bounds.Left + (screen.Bounds.Width - physW) / 2;
         int physY = bottomPhys - physH - (int)Math.Round(_config.DockBottomMargin * sy);
+        _barTopOffsetPhys = (int)Math.Round(headroom * sy);
 
         if (!force && Math.Abs(physX - _lastPhysX) <= 1 && Math.Abs(physY - _lastPhysY) <= 1
             && Math.Abs(physW - _lastPhysW) <= 1 && Math.Abs(physH - _lastPhysH) <= 1)
@@ -300,7 +916,12 @@ public partial class DockWindow : Window
         {
             Win32.SetWindowPos(hwnd, Win32.HWND_TOPMOST, physX, physY, physW, physH, Win32.SWP_NOACTIVATE);
         }
-        Dispatcher.BeginInvoke(DispatcherPriority.Loaded, UpdateScrollNavButtons);
+        MarkMagnifyLayoutDirty();
+        Dispatcher.BeginInvoke(DispatcherPriority.Loaded, () =>
+        {
+            UpdateScrollNavButtons();
+            MarkMagnifyLayoutDirty();
+        });
     }
 
     internal static (double TargetWidth, double AppScrollMaxWidth) ComputeDockWidthLayout(
@@ -360,15 +981,15 @@ public partial class DockWindow : Window
 
     private void UpdateScrollNavButtons()
     {
-        bool overflow = AppScroll.ScrollableWidth > 2;
+        bool overflow = AppScroll.ScrollableWidth > 4;
         if (!overflow)
         {
             ScrollLeftBtn.Visibility = Visibility.Collapsed;
             ScrollRightBtn.Visibility = Visibility.Collapsed;
             return;
         }
-        ScrollLeftBtn.Visibility = AppScroll.HorizontalOffset > 1 ? Visibility.Visible : Visibility.Collapsed;
-        ScrollRightBtn.Visibility = AppScroll.HorizontalOffset < AppScroll.ScrollableWidth - 1 ? Visibility.Visible : Visibility.Collapsed;
+        ScrollLeftBtn.Visibility = AppScroll.HorizontalOffset > 2 ? Visibility.Visible : Visibility.Collapsed;
+        ScrollRightBtn.Visibility = AppScroll.HorizontalOffset < AppScroll.ScrollableWidth - 2 ? Visibility.Visible : Visibility.Collapsed;
     }
 
     private void AppScroll_PreviewMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
@@ -379,17 +1000,40 @@ public partial class DockWindow : Window
         _appDragMode = AppDragMode.None;
         _appDragStartPoint = e.GetPosition(AppScroll);
         _appDragStartOffset = AppScroll.HorizontalOffset;
-        _appDragPinnedIndex = ResolvePinnedIndexFromVisual(e.OriginalSource as DependencyObject);
-        _appDragTargetPinIndex = _appDragPinnedIndex;
+        _appDragSlotIndex = ResolveSlotIndexFromVisual(e.OriginalSource as DependencyObject);
+        // 若点在相邻图标 4px 缝隙上，按 X 坐标温柔吸附到最近槽位，提高拖拽命中率
+        if (_appDragSlotIndex < 0 && _slotRefs.Count > 0)
+        {
+            Point inPanel = e.GetPosition(AppsPanel);
+            int near = ResolveNearestSlotIndex(inPanel.X);
+            if (near >= 0)
+            {
+                var c = _slotRefs[near].Container;
+                double cx = VisualTreeHelper.GetOffset(c).X + c.ActualWidth * 0.5;
+                if (Math.Abs(inPanel.X - cx) <= CurrentSlotPitch * 0.58)
+                    _appDragSlotIndex = near;
+            }
+        }
+        _appDragTargetSlotIndex = _appDragSlotIndex;
+        if (_appDragSlotIndex >= 0 && _appDragSlotIndex < _slotRefs.Count)
+        {
+            var c = _slotRefs[_appDragSlotIndex].Container;
+            _appDragSlotOriginCenterX = VisualTreeHelper.GetOffset(c).X + c.ActualWidth * 0.5;
+        }
     }
 
     private void AppScroll_PreviewMouseMove(object sender, MouseEventArgs e)
     {
         if (!_appDragPointerDown) return;
-        // 远程桌面丢 MouseUp 自愈：松开左键立刻退出拖拽，绝不死锁鼠标
+        // 远程桌面（如 GameViewer）偶发丢 MouseUp 自愈：若已把图标拖到新槽位则自动提交落位，否则安全取消，绝不死锁鼠标
         if (e.LeftButton != MouseButtonState.Pressed)
         {
-            EndAppDrag(commitReorder: false);
+            bool shouldCommit = _appDragMoved
+                && _appDragMode == AppDragMode.ReorderSlot
+                && _appDragSlotIndex >= 0
+                && _appDragTargetSlotIndex >= 0
+                && _appDragTargetSlotIndex != _appDragSlotIndex;
+            EndAppDrag(commitReorder: shouldCommit);
             return;
         }
 
@@ -397,19 +1041,21 @@ public partial class DockWindow : Window
         double dx = cur.X - _appDragStartPoint.X;
         if (!_appDragMoved)
         {
-            if (Math.Abs(dx) < 6) return;
+            if (Math.Abs(dx) < 5) return;
 
-            if (AppScroll.ScrollableWidth > 2)
+            var decided = DecideAppDragMode(_config.DockDragReorderEnabled, _appDragSlotIndex, _slotRefs.Count, AppScroll.ScrollableWidth);
+            if (decided == AppDragMode.None) return;
+
+            _appDragMode = decided;
+            HidePreviewPopupImmediate();
+            if (_appDragMode == AppDragMode.ReorderSlot)
             {
-                _appDragMode = AppDragMode.ScrollPan;
-            }
-            else if (_appDragPinnedIndex >= 0 && _config.PinnedApps.Count > 1)
-            {
-                _appDragMode = AppDragMode.ReorderPin;
-            }
-            else
-            {
-                return;
+                StopMagnifyLoopImmediate();
+                if (_appDragSlotIndex >= 0 && _appDragSlotIndex < _slotRefs.Count)
+                {
+                    var c = _slotRefs[_appDragSlotIndex].Container;
+                    _appDragSlotOriginCenterX = VisualTreeHelper.GetOffset(c).X + c.ActualWidth * 0.5;
+                }
             }
 
             _appDragMoved = true;
@@ -428,15 +1074,27 @@ public partial class DockWindow : Window
             return;
         }
 
-        if (_appDragMode == AppDragMode.ReorderPin)
+        if (_appDragMode == AppDragMode.ReorderSlot)
         {
-            Point inPanel = e.GetPosition(AppsPanel);
-            int targetIdx = ComputePinnedDropIndex(inPanel.X, _config.PinnedApps.Count);
-            if (targetIdx != _appDragTargetPinIndex)
+            // 若 Dock 处于可滚溢出态，拖至左右边缘 30px 自动平顺跟滚，支持跨滚动区长距离自由拖排
+            if (AppScroll.ScrollableWidth > 4)
             {
-                _appDragTargetPinIndex = targetIdx;
-                UpdatePinDragPreviewVisuals(_appDragPinnedIndex, _appDragTargetPinIndex);
+                if (cur.X < 30 && AppScroll.HorizontalOffset > 0)
+                {
+                    AppScroll.ScrollToHorizontalOffset(Math.Max(0, AppScroll.HorizontalOffset - 12));
+                    UpdateScrollNavButtons();
+                }
+                else if (cur.X > AppScroll.ViewportWidth - 30 && AppScroll.HorizontalOffset < AppScroll.ScrollableWidth)
+                {
+                    AppScroll.ScrollToHorizontalOffset(Math.Min(AppScroll.ScrollableWidth, AppScroll.HorizontalOffset + 12));
+                    UpdateScrollNavButtons();
+                }
             }
+
+            Point inPanel = e.GetPosition(AppsPanel);
+            int targetIdx = ResolveNearestSlotIndex(inPanel.X);
+            _appDragTargetSlotIndex = targetIdx;
+            UpdateSlotDragPreviewVisuals(_appDragSlotIndex, _appDragTargetSlotIndex, inPanel.X);
             e.Handled = true;
         }
     }
@@ -445,7 +1103,7 @@ public partial class DockWindow : Window
     {
         if (!_appDragPointerDown) return;
         bool wasMoved = _appDragMoved;
-        EndAppDrag(commitReorder: wasMoved && _appDragMode == AppDragMode.ReorderPin);
+        EndAppDrag(commitReorder: wasMoved && _appDragMode == AppDragMode.ReorderSlot);
         if (wasMoved)
         {
             _suppressNextIconClickUntilTick = Environment.TickCount64 + 180;
@@ -457,63 +1115,256 @@ public partial class DockWindow : Window
     {
         if (_appDragPointerDown)
         {
-            EndAppDrag(commitReorder: false);
+            // 兼容远程桌面 / Win10 先触发 WM_CAPTURECHANGED 再发 MouseUp 的时序：若松手且已拖到新位则照常落位提交
+            bool shouldCommit = _appDragMoved
+                && _appDragMode == AppDragMode.ReorderSlot
+                && Mouse.LeftButton != MouseButtonState.Pressed
+                && _appDragSlotIndex >= 0
+                && _appDragTargetSlotIndex >= 0
+                && _appDragTargetSlotIndex != _appDragSlotIndex;
+            EndAppDrag(commitReorder: shouldCommit);
         }
     }
 
     private void EndAppDrag(bool commitReorder)
     {
-        int fromIdx = _appDragPinnedIndex;
-        int toIdx = _appDragTargetPinIndex;
-        bool wasReorder = _appDragMode == AppDragMode.ReorderPin;
+        int fromIdx = _appDragSlotIndex;
+        int toIdx = _appDragTargetSlotIndex;
+        bool wasReorder = _appDragMode == AppDragMode.ReorderSlot;
 
         _appDragPointerDown = false;
         _appDragMoved = false;
         _appDragMode = AppDragMode.None;
-        _appDragPinnedIndex = -1;
-        _appDragTargetPinIndex = -1;
+        _appDragSlotIndex = -1;
+        _appDragTargetSlotIndex = -1;
         AppScroll.ClearValue(CursorProperty);
         if (AppScroll.IsMouseCaptured) AppScroll.ReleaseMouseCapture();
-        if (wasReorder) UpdatePinDragPreviewVisuals(-1, -1);
+        if (wasReorder) UpdateSlotDragPreviewVisuals(-1, -1);
 
-        if (commitReorder && fromIdx >= 0 && toIdx >= 0 && fromIdx != toIdx
-            && MovePinnedAppOrder(_config.PinnedApps, fromIdx, toIdx))
+        if (!commitReorder || fromIdx < 0 || toIdx < 0 || fromIdx == toIdx
+            || fromIdx >= _slotRefs.Count || toIdx >= _slotRefs.Count)
+            return;
+
+        var srcSlot = _slotRefs[fromIdx];
+        var dstSlot = _slotRefs[toIdx];
+
+        // 0) 统一自由轨道模式：打破固定与运行区围墙！任何图标（固定/未固定）均可任意跨区穿插摆放（如把三个浏览器放一块），并自动持久记住顺序！
+        if (_config.DockUnifiedTrackEnabled)
         {
-            _lastStructureSig = string.Empty;
-            _onConfigChanged();
-            ForceRefresh();
+            var visibleOrderIds = _slotRefs.Select(s => s.SlotOrderId).ToList();
+            if (MoveUnifiedSlotOrder(_config.DockUnifiedOrder, visibleOrderIds, fromIdx, toIdx))
+            {
+                // 同步保持 PinnedApps 内部的相对顺序一致
+                SyncPinnedRelativeOrderFromUnified(_config.PinnedApps, _config.DockUnifiedOrder);
+                _lastStructureSig = string.Empty;
+                _onConfigChanged();
+                ForceRefresh();
+            }
+            return;
+        }
+
+        // 1) 经典分栏模式：固定区内部自由拖拽排序
+        if (srcSlot.PinnedIndex >= 0 && dstSlot.PinnedIndex >= 0)
+        {
+            if (MovePinnedAppOrder(_config.PinnedApps, srcSlot.PinnedIndex, dstSlot.PinnedIndex))
+            {
+                _lastStructureSig = string.Empty;
+                _onConfigChanged();
+                ForceRefresh();
+            }
+            return;
+        }
+
+        // 2) 经典分栏模式：运行区（未固定打开窗口）内部自由拖拽排序
+        if (srcSlot.PinnedIndex < 0 && dstSlot.PinnedIndex < 0)
+        {
+            var runningSlots = _slotRefs.Where(s => s.PinnedIndex < 0 && !string.IsNullOrEmpty(s.RunningOrderKey)).ToList();
+            int runFrom = runningSlots.IndexOf(srcSlot);
+            int runTo = runningSlots.IndexOf(dstSlot);
+            var keys = runningSlots.Select(s => s.RunningOrderKey).ToList();
+            if (MoveRunningOrderKey(_runningOrder, keys, runFrom, runTo))
+            {
+                _lastStructureSig = string.Empty;
+                ForceRefresh();
+            }
+            return;
+        }
+
+        // 3) 经典分栏模式：把运行区窗口拖进固定区 -> 自动固定到目标槽位
+        if (srcSlot.PinnedIndex < 0 && dstSlot.PinnedIndex >= 0
+            && !string.IsNullOrEmpty(srcSlot.RunningExePath) && File.Exists(srcSlot.RunningExePath))
+        {
+            int insertAt = Math.Clamp(dstSlot.PinnedIndex, 0, _config.PinnedApps.Count);
+            if (!_config.PinnedApps.Any(p => p.Path.Equals(srcSlot.RunningExePath, StringComparison.OrdinalIgnoreCase)))
+            {
+                _config.PinnedApps.Insert(insertAt, new DockPinItem
+                {
+                    Name = string.IsNullOrWhiteSpace(srcSlot.RunningAppName)
+                        ? Path.GetFileNameWithoutExtension(srcSlot.RunningExePath)
+                        : srcSlot.RunningAppName,
+                    Path = srcSlot.RunningExePath,
+                });
+                _lastStructureSig = string.Empty;
+                _onConfigChanged();
+                ForceRefresh();
+            }
         }
     }
 
-    private int ResolvePinnedIndexFromVisual(DependencyObject? source)
+    /// <summary>
+    /// 统一自由轨道排序算法（纯函数可单元测试）：
+    /// 将当前屏幕上可见的全部槽位（含固定应用与未固定运行窗口）按拖拽结果重排，并无损合并回持久化列表
+    /// （当前未打开但曾排过序的后台软件位置会被温柔保留，下次打开自动回到老地方！）。
+    /// </summary>
+    internal static bool MoveUnifiedSlotOrder(List<string> savedOrder, List<string> visibleOrderIds, int fromIndex, int toIndex)
+    {
+        if (fromIndex < 0 || toIndex < 0 || fromIndex >= visibleOrderIds.Count || toIndex >= visibleOrderIds.Count || fromIndex == toIndex)
+            return false;
+
+        var reordered = new List<string>(visibleOrderIds);
+        string moved = reordered[fromIndex];
+        reordered.RemoveAt(fromIndex);
+        reordered.Insert(toIndex, moved);
+
+        // 先把所有当前可见的 ID 按新顺序放好，再保留 savedOrder 中当前未显示的历史记忆项（避免丢记忆）
+        var visibleSet = new HashSet<string>(reordered, StringComparer.OrdinalIgnoreCase);
+        var merged = new List<string>(reordered.Count + savedOrder.Count);
+        int visCursor = 0;
+
+        foreach (var old in savedOrder)
+        {
+            if (visibleSet.Contains(old))
+            {
+                if (visCursor < reordered.Count) merged.Add(reordered[visCursor++]);
+            }
+            else if (!string.IsNullOrWhiteSpace(old))
+            {
+                merged.Add(old);
+            }
+        }
+        while (visCursor < reordered.Count) merged.Add(reordered[visCursor++]);
+
+        // 去重保序
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        savedOrder.Clear();
+        foreach (var id in merged)
+        {
+            if (seen.Add(id)) savedOrder.Add(id);
+        }
+        return true;
+    }
+
+    private void SyncPinnedRelativeOrderFromUnified(List<DockPinItem> pinnedApps, List<string> unifiedOrder)
+    {
+        if (pinnedApps.Count <= 1 || unifiedOrder.Count == 0) return;
+        var rank = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        for (int i = 0; i < unifiedOrder.Count; i++) rank[unifiedOrder[i]] = i;
+
+        var sorted = pinnedApps
+            .Select((p, idx) => (Pin: p, OldIdx: idx, Rank: rank.TryGetValue(BuildPinSlotOrderId(p), out int r) ? r : int.MaxValue))
+            .OrderBy(x => x.Rank)
+            .ThenBy(x => x.OldIdx)
+            .Select(x => x.Pin)
+            .ToList();
+        pinnedApps.Clear();
+        pinnedApps.AddRange(sorted);
+    }
+
+    internal string BuildPinSlotOrderId(DockPinItem pin)
+    {
+        string key = ResolvePinProcessKey(pin.Path);
+        if (!string.IsNullOrWhiteSpace(key)) return "app:" + key.ToLowerInvariant();
+        return "pin:" + (pin.Path ?? pin.Name).Trim().ToLowerInvariant();
+    }
+
+    private int ResolveSlotIndexFromVisual(DependencyObject? source)
     {
         while (source != null && source != AppsPanel)
         {
             if (source is Border b)
             {
-                var slot = _slotRefs.FirstOrDefault(s => ReferenceEquals(s.Container, b));
-                if (slot != null) return slot.PinnedIndex;
+                for (int i = 0; i < _slotRefs.Count; i++)
+                {
+                    if (ReferenceEquals(_slotRefs[i].Container, b)) return i;
+                }
             }
             source = VisualTreeHelper.GetParent(source);
         }
         return -1;
     }
 
-    private void UpdatePinDragPreviewVisuals(int draggingIdx, int targetIdx)
+    private int ResolveNearestSlotIndex(double localXInAppsPanel)
     {
-        var dropBrush = new SolidColorBrush(Color.FromArgb(215, 130, 196, 255));
-        dropBrush.Freeze();
-        var activeBd = new SolidColorBrush(Color.FromArgb(115, 255, 255, 255));
-        activeBd.Freeze();
-
-        foreach (var slot in _slotRefs)
+        if (_slotRefs.Count == 0) return -1;
+        int best = 0;
+        double bestDist = double.MaxValue;
+        for (int i = 0; i < _slotRefs.Count; i++)
         {
-            if (slot.PinnedIndex < 0) continue;
-            slot.Container.Opacity = slot.PinnedIndex == draggingIdx ? 0.52 : 1.0;
-            if (draggingIdx >= 0 && slot.PinnedIndex == targetIdx && targetIdx != draggingIdx)
+            var c = _slotRefs[i].Container;
+            double cx = VisualTreeHelper.GetOffset(c).X + c.ActualWidth * 0.5;
+            double d = Math.Abs(localXInAppsPanel - cx);
+            if (d < bestDist)
             {
+                bestDist = d;
+                best = i;
+            }
+        }
+        return best;
+    }
+
+    private void UpdateSlotDragPreviewVisuals(int draggingIdx, int targetIdx, double pointerXInPanel = double.NaN)
+    {
+        var dropBrush = CreateFrozenBrush(Color.FromArgb(240, 118, 192, 255));
+        bool useLight = _lastResolvedLightInk;
+        var activeBd = useLight ? FrozenActiveBd : FrozenDarkActiveBd;
+        double pitch = CurrentSlotPitch;
+
+        for (int i = 0; i < _slotRefs.Count; i++)
+        {
+            var slot = _slotRefs[i];
+            if (draggingIdx < 0)
+            {
+                slot.Container.Opacity = 1.0;
+                slot.MoveTx.X = 0;
+                slot.MoveTx.Y = 0;
+                Panel.SetZIndex(slot.Container, 0);
+                slot.Container.BorderBrush = slot.IsForeground ? activeBd : Brushes.Transparent;
+                slot.Container.BorderThickness = new Thickness(1);
+                continue;
+            }
+
+            if (i == draggingIdx)
+            {
+                // 被拖图标轻抬跟手平滑移动，最顶层清晰可见
+                slot.Container.Opacity = 0.90;
+                double shift = double.IsNaN(pointerXInPanel) ? 0 : (pointerXInPanel - _appDragSlotOriginCenterX);
+                double maxSpan = Math.Max(pitch, _slotRefs.Count * pitch);
+                slot.MoveTx.X = Math.Clamp(shift, -maxSpan, maxSpan);
+                slot.MoveTx.Y = -5;
+                Panel.SetZIndex(slot.Container, 50);
                 slot.Container.BorderBrush = dropBrush;
                 slot.Container.BorderThickness = new Thickness(1.5);
+                continue;
+            }
+
+            // 邻近图标实时平滑让开目标槽位，直观呈现落位预览
+            double neighborShift = 0;
+            if (targetIdx > draggingIdx && i > draggingIdx && i <= targetIdx)
+                neighborShift = -pitch;
+            else if (targetIdx < draggingIdx && i >= targetIdx && i < draggingIdx)
+                neighborShift = pitch;
+
+            slot.Container.Opacity = 1.0;
+            slot.MoveTx.X = neighborShift;
+            slot.MoveTx.Y = 0;
+            Panel.SetZIndex(slot.Container, 0);
+
+            if (i == targetIdx && targetIdx != draggingIdx)
+            {
+                slot.Container.BorderBrush = dropBrush;
+                slot.Container.BorderThickness = targetIdx > draggingIdx
+                    ? new Thickness(1, 1, 2.5, 1)
+                    : new Thickness(2.5, 1, 1, 1);
             }
             else
             {
@@ -521,6 +1372,20 @@ public partial class DockWindow : Window
                 slot.Container.BorderThickness = new Thickness(1);
             }
         }
+    }
+
+    internal static bool MoveRunningOrderKey(Dictionary<string, int> orderMap, List<string> orderedKeys, int fromIndex, int toIndex)
+    {
+        if (fromIndex < 0 || toIndex < 0 || fromIndex >= orderedKeys.Count || toIndex >= orderedKeys.Count || fromIndex == toIndex)
+            return false;
+        string item = orderedKeys[fromIndex];
+        orderedKeys.RemoveAt(fromIndex);
+        orderedKeys.Insert(toIndex, item);
+        for (int i = 0; i < orderedKeys.Count; i++)
+        {
+            orderMap[orderedKeys[i]] = i + 1;
+        }
+        return true;
     }
 
     internal static int ComputePinnedDropIndex(double localX, int pinnedCount, double slotWidth = 44.0)
@@ -547,14 +1412,13 @@ public partial class DockWindow : Window
         _lastDockResizeTick = now;
         _dockInteractUntilTick = now + 600;
 
-        // 向上拖放大，向下拖缩小，实时响应并居中贴底
+        // 向上拖放大，向下拖缩小，实时原生整数缩放并居中贴底（0 拉伸模糊）
         double deltaScale = -e.VerticalChange / 64.0;
         double next = Math.Round(Math.Clamp(_config.DockScale + deltaScale, 0.70, 1.65), 2);
         if (Math.Abs(next - _config.DockScale) < 0.01) return;
         _config.DockScale = next;
-        DockItemsHost.LayoutTransform = Math.Abs(next - 1.0) < 0.001
-            ? Transform.Identity
-            : new ScaleTransform(next, next);
+        ApplyDockMetricScale(next);
+        DrawTray();
         ResizeAndReposition(force: true);
     }
 
@@ -588,7 +1452,7 @@ public partial class DockWindow : Window
         double maxW = screen.Bounds.Width / sx;
         double scale = Math.Clamp(_config.DockScale, 0.70, 1.65);
         double sideW = DockLeftGroup.ActualWidth + DockRightGroup.ActualWidth;
-        double minW = Math.Min(maxW, Math.Max(240, Math.Ceiling((sideW + 84) * scale + 20)));
+        double minW = Math.Min(maxW, Math.Max(240, Math.Ceiling(sideW + 84 * scale + 20)));
         double baseW = _config.DockCustomWidth >= 240 ? _config.DockCustomWidth : (ActualWidth > 200 ? ActualWidth : Width);
         double nextW = Math.Round(Math.Clamp(baseW + widthDelta, minW, maxW));
         if (maxW - nextW <= 14) nextW = Math.Round(maxW);
@@ -640,7 +1504,7 @@ public partial class DockWindow : Window
     {
         if (Environment.TickCount64 < _dockInteractUntilTick) return true;
         if (Visibility != Visibility.Visible) return false;
-        if (IsMouseOver || IsActive) return true;
+        if (IsMouseOver || IsActive || (_previewPopup != null && _previewPopup.Visibility == Visibility.Visible && _previewPopup.IsMouseOver)) return true;
 
         // 同时用物理光标坐标兜底（含 ±10px 缓冲），确保鼠标正指在或刚点击 Dock 时绝对不会被误隐藏
         if (_lastPhysW > 0 && _lastPhysH > 0 && Win32.GetCursorPos(out var pt))
@@ -676,6 +1540,7 @@ public partial class DockWindow : Window
         if (!_config.DockAutoHideInFullscreen) return;
         if (hwnd != IntPtr.Zero)
         {
+            ClearFlashingForHwnds(hwnd);
             Win32.GetWindowThreadProcessId(hwnd, out uint evPid);
             if (evPid == _selfPid) return;
         }
@@ -828,11 +1693,17 @@ public partial class DockWindow : Window
         {
             ClockTimeText.Text = timeStr;
             ClockTimeShadow.Text = timeStr;
+            ClockTimeOutlineL.Text = timeStr;
+            ClockTimeOutlineR.Text = timeStr;
+            ClockTimeOutlineT.Text = timeStr;
         }
         if (ClockDateText.Text != dateStr)
         {
             ClockDateText.Text = dateStr;
             ClockDateShadow.Text = dateStr;
+            ClockDateOutlineL.Text = dateStr;
+            ClockDateOutlineR.Text = dateStr;
+            ClockDateOutlineT.Text = dateStr;
         }
 
         var screen = ResolveTargetScreen();
@@ -866,7 +1737,11 @@ public partial class DockWindow : Window
                     _refreshTimer.Interval = TimeSpan.FromMilliseconds(1500);
                 _hiddenByFullscreen = true;
                 _nonFullscreenStreak = 0;
-                if (Visibility == Visibility.Visible) Hide();
+                if (Visibility == Visibility.Visible)
+                {
+                    HidePreviewPopupImmediate();
+                    Hide();
+                }
                 return;
             }
 
@@ -888,10 +1763,10 @@ public partial class DockWindow : Window
             if (_isPrimary) IsPrimaryInFullscreenGame = false;
         }
 
-        // 日常稳态 750ms 保底轮询（前台切换/Win键已走 0ms 事件驱动），游戏期副屏 1500ms 极限省电零干扰
+        // 日常稳态 1000ms 保底轮询（前台切换/Win键/ShellHook新消息均走 0ms 事件驱动），游戏期副屏 1500ms 极限省电
         var desiredInterval = (!_isPrimary && IsPrimaryInFullscreenGame)
             ? TimeSpan.FromMilliseconds(1500)
-            : TimeSpan.FromMilliseconds(750);
+            : TimeSpan.FromMilliseconds(1000);
         if (_refreshTimer.Interval != desiredInterval) _refreshTimer.Interval = desiredInterval;
 
         // 仅在非全屏的「Dock 自动贴底隐藏」模式下监听底边鼠标呼出
@@ -907,9 +1782,19 @@ public partial class DockWindow : Window
             }
             if (!cursorAtBottomEdge && !IsMouseOver)
             {
-                if (Visibility == Visibility.Visible) Hide();
+                if (Visibility == Visibility.Visible)
+                {
+                    HidePreviewPopupImmediate();
+                    Hide();
+                }
                 return;
             }
+        }
+
+        // 正在左键拖拽排序/滚动期间暂停重建应用槽位，彻底杜绝 750ms 定时器中途清空正在拖动的图标！
+        if (_appDragPointerDown || _appDragMoved)
+        {
+            return;
         }
 
         // 获取双屏共享运行窗口快照：仅在应用集合变化时重建按钮；切屏只换激活窗口时 0ms 原地高亮，零卡顿零错位！
@@ -941,6 +1826,7 @@ public partial class DockWindow : Window
                 {
                     UpdateLayout();
                     ResizeAndReposition(force: true);
+                    SampleAdaptiveInkIfNeeded(screen, forceSample: true);
                 }
             });
         }
@@ -948,7 +1834,37 @@ public partial class DockWindow : Window
         {
             UpdateLayout();
             ResizeAndReposition(force: true);
+            SampleAdaptiveInkIfNeeded(screen, forceSample: true);
             if (_isPrimary) ScheduleQuickTrayRefresh();
+        }
+        else
+        {
+            // O(1) 轻巡检通讯/邮件类后台窗口标题未读提示变化，0 槽位重建即时点亮右上角红点
+            if (_config.DockMessageBadgeEnabled)
+            {
+                bool badgeDirty = false;
+                foreach (var slot in _slotRefs)
+                {
+                    if (slot.IsForeground || slot.OrderedHwnds.Count == 0 || !MessagingGroupKeys.Contains(slot.GroupKey))
+                        continue;
+                    bool nextHint = false;
+                    foreach (var h in slot.OrderedHwnds)
+                    {
+                        if (HasUnreadMessageTitleHint(slot.GroupKey, Win32.GetWindowTextFast(h)))
+                        {
+                            nextHint = true;
+                            break;
+                        }
+                    }
+                    if (slot.HasTitleUnreadHint != nextHint)
+                    {
+                        slot.HasTitleUnreadHint = nextHint;
+                        badgeDirty = true;
+                    }
+                }
+                if (badgeDirty) UpdateAlertBadgesInPlace();
+            }
+            SampleAdaptiveInkIfNeeded(screen, forceSample: false);
         }
 
         if (_isPrimary) PollTray();
@@ -956,21 +1872,49 @@ public partial class DockWindow : Window
 
     private string BuildStructureSignature(List<RunningWindowInfo> running)
     {
-        var sb = new StringBuilder();
-        sb.Append(_config.ThemePreset).Append('|').Append(_config.HideShortcutArrows ? '1' : '0').Append('|');
-        foreach (var p in _config.PinnedApps) sb.Append(p.Path).Append('|');
+        var sb = _sigBuilder;
+        sb.Clear();
+        sb.Append(_config.ThemePreset).Append('|')
+            .Append(_config.HideShortcutArrows ? '1' : '0').Append('|')
+            .Append(_config.GroupSameAppWindows ? 'G' : 'S').Append('|')
+            .Append(_config.DockUnifiedTrackEnabled ? 'U' : 'D').Append('|')
+            .Append(_config.DockSplitIslands ? 'I' : 'F').Append('|')
+            .Append(_config.DockShowLeftIsland ? '1' : '0').Append(_config.DockShowRightIsland ? '1' : '0').Append('|')
+            .Append(_config.DockMagnifyEnabled ? 'M' : 'N').Append('|')
+            .Append(_config.DockHoverLabelEnabled ? 'L' : 'X').Append('|')
+            .Append(_config.DockSideAnimationsEnabled ? 'B' : 'P').Append('|')
+            .Append(Math.Round(_config.DockMagnifyScale, 2)).Append('|')
+            .Append(Math.Round(_config.DockScale, 2)).Append('|');
+        for (int i = 0; i < _config.PinnedApps.Count; i++) sb.Append(_config.PinnedApps[i].Path).Append('|');
+        if (_config.DockUnifiedTrackEnabled)
+        {
+            sb.Append("UO:");
+            for (int i = 0; i < _config.DockUnifiedOrder.Count; i++) sb.Append(_config.DockUnifiedOrder[i]).Append(',');
+        }
         sb.Append("##");
-        foreach (var r in running.OrderBy(x => x.Hwnd.ToInt64()))
-            sb.Append(r.Hwnd.ToInt64()).Append('|');
+        // 避免每 750ms 的 LINQ OrderBy 托管分配：按 HWND 顺序轻量追加
+        int rc = running.Count;
+        if (rc > 0)
+        {
+            Span<long> keys = rc <= 64 ? stackalloc long[rc] : new long[rc];
+            for (int i = 0; i < rc; i++) keys[i] = running[i].Hwnd.ToInt64();
+            keys.Sort();
+            for (int i = 0; i < rc; i++) sb.Append(keys[i]).Append('|');
+        }
         return sb.ToString();
     }
 
     private static readonly SolidColorBrush FrozenActiveBg = CreateFrozenBrush(Color.FromArgb(62, 255, 255, 255));
     private static readonly SolidColorBrush FrozenActiveBd = CreateFrozenBrush(Color.FromArgb(115, 255, 255, 255));
+    private static readonly SolidColorBrush FrozenDarkActiveBg = CreateFrozenBrush(Color.FromArgb(42, 40, 32, 72));
+    private static readonly SolidColorBrush FrozenDarkActiveBd = CreateFrozenBrush(Color.FromArgb(88, 56, 44, 96));
     private static readonly SolidColorBrush FrozenLightActiveDot = CreateFrozenBrush(Color.FromRgb(152, 206, 255));
     private static readonly SolidColorBrush FrozenLightIdleDot = CreateFrozenBrush(Color.FromArgb(215, 232, 240, 255));
-    private static readonly SolidColorBrush FrozenDarkActiveDot = CreateFrozenBrush(Color.FromRgb(90, 126, 255));
-    private static readonly SolidColorBrush FrozenDarkIdleDot = CreateFrozenBrush(Color.FromArgb(170, 96, 110, 150));
+    private static readonly SolidColorBrush FrozenDarkActiveDot = CreateFrozenBrush(Color.FromRgb(74, 108, 242));
+    private static readonly SolidColorBrush FrozenDarkIdleDot = CreateFrozenBrush(Color.FromArgb(185, 62, 54, 96));
+    private static readonly SolidColorBrush FrozenAlertRed = CreateFrozenBrush(Color.FromRgb(255, 68, 88));
+    private static readonly SolidColorBrush FrozenAlertRingLight = CreateFrozenBrush(Color.FromArgb(238, 255, 255, 255));
+    private static readonly SolidColorBrush FrozenAlertRingDark = CreateFrozenBrush(Color.FromArgb(228, 22, 26, 40));
 
     private static SolidColorBrush CreateFrozenBrush(Color c)
     {
@@ -981,26 +1925,98 @@ public partial class DockWindow : Window
 
     private void UpdateActiveHighlightInPlace(IntPtr fgHwnd)
     {
-        var palette = FenceWindow.GetThemePalette(_config.ThemePreset);
-        bool useLight = palette.IsDark || _config.GlassOpacity < 0.52;
-        var activeBg = FrozenActiveBg;
-        var activeBd = FrozenActiveBd;
+        bool useLight = _lastResolvedLightInk;
+        var activeBg = useLight ? FrozenActiveBg : FrozenDarkActiveBg;
+        var activeBd = useLight ? FrozenActiveBd : FrozenDarkActiveBd;
         var activeDot = useLight ? FrozenLightActiveDot : FrozenDarkActiveDot;
         var idleDot = useLight ? FrozenLightIdleDot : FrozenDarkIdleDot;
 
         foreach (var slot in _slotRefs)
         {
             bool isFg = slot.Hwnds.Contains(fgHwnd);
+            if (isFg) ClearFlashingForHwnds(fgHwnd, slot.Hwnds);
             if (slot.IsForeground == isFg) continue;
             slot.IsForeground = isFg;
             slot.Container.Background = isFg ? activeBg : GlassSurface.HitSurface;
             slot.Container.BorderBrush = isFg ? activeBd : Brushes.Transparent;
             if (slot.IndicatorDot != null)
             {
-                slot.IndicatorDot.Width = isFg ? 15 : 5;
+                slot.IndicatorDot.Width = isFg ? 14 : 5;
                 slot.IndicatorDot.Background = isFg ? activeDot : idleDot;
             }
+            if (slot.IndicatorHost != null)
+            {
+                foreach (UIElement child in slot.IndicatorHost.Children)
+                {
+                    if (child is Border b && !ReferenceEquals(b, slot.IndicatorDot))
+                        b.Background = isFg ? activeDot : idleDot;
+                }
+            }
         }
+        UpdateAlertBadgesInPlace();
+    }
+
+    /// <summary>
+    /// 归一化应用归并 Key：
+    /// 1) 忽略安装目录与版本号子目录差异（如 WXWork\4.1.x\WXWork.exe 与 WXWork\WXWork.exe 统一合并）；
+    /// 2) 归并常见多进程外壳与独立网页/小程序子窗（企业微信、微信、QQ/QQNT、钉钉、飞书、Chrome 等），彻底避免同应用分裂成多个图标。
+    /// </summary>
+    internal static string NormalizeAppGroupKey(string? processKey, string? exePath)
+    {
+        string raw = !string.IsNullOrWhiteSpace(processKey)
+            ? processKey.Trim()
+            : (!string.IsNullOrWhiteSpace(exePath) ? Path.GetFileNameWithoutExtension(exePath) : string.Empty);
+        if (string.IsNullOrWhiteSpace(raw)) return string.Empty;
+
+        string k = raw.ToLowerInvariant();
+        if (k.EndsWith(".exe", StringComparison.Ordinal)) k = k[..^4];
+
+        // 常见桌面应用 / 游戏平台多进程与 CEF 网页子窗合并映射
+        if (k is "wxwork" or "wxworkweb" or "wxworkminiprogram" or "wxworkmail") return "wxwork";
+        if (k is "wechat" or "weixin" or "wechatappex" or "wechatplayer" or "wechatbrowser") return "wechat";
+        if (k is "qq" or "qqnt") return "qq";
+        if (k is "dingtalk" or "dingtalkweb" or "dingtalklauncher") return "dingtalk";
+        if (k is "feishu" or "lark" or "feishumini") return "feishu";
+        if (k is "steam" or "steamwebhelper" or "steamservice") return "steam";
+        if (k is "epicgameslauncher" or "epicwebhelper") return "epicgameslauncher";
+        if (k is "wegame" or "tgp_daemon" or "rail") return "wegame";
+        if (k is "battlenet" or "battle.net") return "battlenet";
+        if (k is "chrome" or "chrome_proxy") return "chrome";
+        if (k is "msedge" or "msedge_proxy") return "msedge";
+        if (k is "code" or "code - insiders") return "code";
+
+        // 通用启动器后缀规整（如 xxxlauncher -> xxx）
+        if (k.Length > 10 && k.EndsWith("launcher", StringComparison.Ordinal))
+        {
+            string trimmed = k[..^8].TrimEnd('_', '-', ' ');
+            if (trimmed.Length >= 3) k = trimmed;
+        }
+        return k;
+    }
+
+    /// <summary>
+    /// 从快捷方式的 TargetPath 与 Arguments 中提取真实目标进程名（兼容 Squirrel/Electron 的 Update.exe --processStart xxx.exe）。
+    /// </summary>
+    internal static string ExtractShortcutTargetKey(string? targetPath, string? arguments, string? fallbackName)
+    {
+        string targetStem = string.IsNullOrWhiteSpace(targetPath) ? string.Empty : Path.GetFileNameWithoutExtension(targetPath);
+        if (targetStem.Equals("Update", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(arguments))
+        {
+            const string flag = "--processStart";
+            int idx = arguments.IndexOf(flag, StringComparison.OrdinalIgnoreCase);
+            if (idx >= 0)
+            {
+                string rest = arguments[(idx + flag.Length)..].TrimStart(' ', '=', '"');
+                int end = rest.IndexOfAny(['"', ' ', '\t']);
+                string argExe = end > 0 ? rest[..end] : rest;
+                if (!string.IsNullOrWhiteSpace(argExe))
+                {
+                    return NormalizeAppGroupKey(Path.GetFileNameWithoutExtension(argExe), argExe);
+                }
+            }
+        }
+        string chosen = !string.IsNullOrWhiteSpace(targetStem) ? targetStem : (fallbackName ?? string.Empty);
+        return NormalizeAppGroupKey(chosen, targetPath);
     }
 
     private string ResolvePinProcessKey(string pinPath)
@@ -1008,7 +2024,8 @@ public partial class DockWindow : Window
         if (string.IsNullOrWhiteSpace(pinPath)) return string.Empty;
         if (SharedLnkTargetKeyCache.TryGetValue(pinPath, out var cached)) return cached;
 
-        string key = Path.GetFileNameWithoutExtension(pinPath);
+        string fallbackStem = Path.GetFileNameWithoutExtension(pinPath);
+        string key = NormalizeAppGroupKey(fallbackStem, pinPath);
         if (pinPath.EndsWith(".lnk", StringComparison.OrdinalIgnoreCase) && File.Exists(pinPath))
         {
             object? shellObj = null;
@@ -1025,10 +2042,9 @@ public partial class DockWindow : Window
                         dynamic sc = shell.CreateShortcut(pinPath);
                         scObj = sc;
                         string target = (string)(sc.TargetPath ?? string.Empty);
-                        if (!string.IsNullOrWhiteSpace(target))
-                        {
-                            key = Path.GetFileNameWithoutExtension(target);
-                        }
+                        string args = (string)(sc.Arguments ?? string.Empty);
+                        string resolved = ExtractShortcutTargetKey(target, args, fallbackStem);
+                        if (!string.IsNullOrWhiteSpace(resolved)) key = resolved;
                     }
                 }
             }
@@ -1046,101 +2062,202 @@ public partial class DockWindow : Window
 
     private void RebuildAppsPanel(List<RunningWindowInfo> running, Forms.Screen screen)
     {
-        _lastIconScale = _config.DockScale;
+        StopMagnifyLoopImmediate();
+        double scale = Math.Clamp(_config.DockScale, 0.70, 1.65);
+        _lastIconScale = scale;
         double preservedScrollOffset = AppScroll.HorizontalOffset;
         AppsPanel.Children.Clear();
         _slotRefs.Clear();
         var palette = FenceWindow.GetThemePalette(_config.ThemePreset);
         var ink = GetDockInk(palette);
+        var sharedHoverBrush = CreateFrozenBrush(ink.HoverBg);
         var consumedHwnds = new HashSet<IntPtr>();
         var (sx, _) = Win32.GetMonitorDpiScale(screen.Bounds.Left + 32, screen.Bounds.Top + 32);
-        double iconPixels = IconSide * _config.DockScale * sx;
+        // 按开启波浪放大后的峰值物理像素提取高清源图，放大 1.65x 依然水晶般锐利
+        double maxMagFactor = _config.DockMagnifyEnabled ? Math.Clamp(_config.DockMagnifyScale, 1.15, 1.65) : 1.0;
+        double iconPixels = IconSide * scale * maxMagFactor * sx;
+        bool groupSameApp = _config.GroupSameAppWindows;
+        bool unifiedTrack = _config.DockUnifiedTrackEnabled;
 
+        // 统一收集固定槽位与未固定运行槽位，统一自由轨道下打破竖线围墙支持全栏跨区穿插排布！
+        var pinnedDescriptors = new List<(string SlotOrderId, int FallbackOrder, Func<UIElement> Build)>();
         for (int pinIndex = 0; pinIndex < _config.PinnedApps.Count; pinIndex++)
         {
             var pin = _config.PinnedApps[pinIndex];
-            string pinKey = ResolvePinProcessKey(pin.Path);
-            string fileStem = Path.GetFileNameWithoutExtension(pin.Path);
+            string pinGroupKey = ResolvePinProcessKey(pin.Path);
+            string fileStemKey = NormalizeAppGroupKey(Path.GetFileNameWithoutExtension(pin.Path), pin.Path);
 
-            // 将同一应用的所有顶层窗口合并归入该固定图标（例如微信主窗 + 微信音视频通话窗不再分裂出两个微信！）
-            var matchedList = running.Where(r =>
+            var allMatched = running.Where(r =>
                 !consumedHwnds.Contains(r.Hwnd)
-                && (r.ProcessKey.Equals(pinKey, StringComparison.OrdinalIgnoreCase)
-                    || r.ProcessKey.Equals(fileStem, StringComparison.OrdinalIgnoreCase)
-                    || r.Title.Contains(pin.Name, StringComparison.OrdinalIgnoreCase))).ToList();
+                && ((!string.IsNullOrEmpty(pinGroupKey) && r.GroupKey.Equals(pinGroupKey, StringComparison.OrdinalIgnoreCase))
+                    || (!string.IsNullOrEmpty(fileStemKey) && r.GroupKey.Equals(fileStemKey, StringComparison.OrdinalIgnoreCase))
+                    || (string.IsNullOrEmpty(r.ExePath) && pin.Name.Length >= 3 && r.Title.Contains(pin.Name, StringComparison.OrdinalIgnoreCase))))
+                .ToList();
 
-            foreach (var m in matchedList) consumedHwnds.Add(m.Hwnd);
-            var matched = matchedList.FirstOrDefault(m => m.IsForeground) ?? matchedList.FirstOrDefault();
+            List<RunningWindowInfo> boundWindows = groupSameApp
+                ? allMatched
+                : (allMatched.Count > 0 ? [allMatched[0]] : []);
+
+            foreach (var m in boundWindows) consumedHwnds.Add(m.Hwnd);
+            var matched = boundWindows.FirstOrDefault(m => m.IsForeground) ?? boundWindows.FirstOrDefault();
 
             string iconPath = matched != null && !string.IsNullOrEmpty(matched.ExePath) ? matched.ExePath : pin.Path;
             var iconSrc = IconHelper.GetIcon(iconPath, _config.HideShortcutArrows, iconPixels)
                 ?? IconHelper.GetIcon(pin.Path, _config.HideShortcutArrows, iconPixels);
 
-            var pinHwnds = matchedList.Select(m => m.Hwnd).ToHashSet();
-            AppsPanel.Children.Add(CreateDockIconButton(
-                title: matched?.Title ?? pin.Name,
+            var orderedHwnds = boundWindows.Select(m => m.Hwnd).ToList();
+            var pinHwnds = orderedHwnds.ToHashSet();
+            var winItems = boundWindows.Select(m => (m.Hwnd, m.Title)).ToList();
+            string label = FormatSlotDisplayLabel(pin.Name, matched?.Title, boundWindows.Count);
+            string slotId = BuildPinSlotOrderId(pin);
+            int capturedPinIndex = pinIndex;
+            string effectiveGroupKey = !string.IsNullOrEmpty(pinGroupKey) ? pinGroupKey : fileStemKey;
+            bool hasUnreadTitle = !boundWindows.Any(m => m.IsForeground)
+                && boundWindows.Any(m => HasUnreadMessageTitleHint(effectiveGroupKey, m.Title));
+
+            pinnedDescriptors.Add((slotId, pinIndex, () => CreateDockIconButton(
+                displayLabel: label,
                 iconSource: iconSrc,
                 isRunning: matched != null,
-                isForeground: matchedList.Any(m => m.IsForeground),
+                isForeground: boundWindows.Any(m => m.IsForeground),
+                orderedHwnds: orderedHwnds,
                 hwnds: pinHwnds,
-                palette: palette,
-                hoverColor: ink.HoverBg,
+                windowItems: winItems,
+                groupKey: effectiveGroupKey,
+                hasTitleUnreadHint: hasUnreadTitle,
+                hoverBrush: sharedHoverBrush,
                 onClick: () =>
                 {
-                    if (pinHwnds.Count > 0) ToggleGroupWindows(pinHwnds, matched?.Hwnd ?? IntPtr.Zero);
+                    HidePreviewPopupImmediate();
+                    if (orderedHwnds.Count > 0)
+                    {
+                        ClearFlashingForHwnds(matched?.Hwnd ?? IntPtr.Zero, orderedHwnds);
+                        ToggleGroupWindows(orderedHwnds, matched?.Hwnd ?? IntPtr.Zero);
+                    }
                     else LaunchPath(pin.Path);
                 },
-                contextMenu: BuildPinContextMenu(pin, pinKey, matched, pinHwnds),
-                pinnedIndex: pinIndex));
+                contextMenuFactory: () => BuildPinContextMenu(pin, pinGroupKey, matched, boundWindows, pinHwnds),
+                pinnedIndex: capturedPinIndex,
+                slotOrderId: slotId)));
         }
 
-        // 其余未固定的运行应用按进程/路径合并去重、跳过无图标幽灵窗，并按首次打开顺序固定占位（切窗口不乱跳！）
-        var rawGroups = running
-            .Where(r => !consumedHwnds.Contains(r.Hwnd))
-            .GroupBy(r => string.IsNullOrEmpty(r.ExePath) ? r.ProcessKey : r.ExePath, StringComparer.OrdinalIgnoreCase)
-            .Select(g =>
-            {
-                var rep = g.FirstOrDefault(x => x.IsForeground) ?? g.First();
-                var src = IconHelper.GetIcon(rep.ExePath, _config.HideShortcutArrows, iconPixels);
-                return (Key: g.Key, Rep: rep, Hwnds: g.Select(x => x.Hwnd).ToHashSet(), IsFg: g.Any(x => x.IsForeground), Icon: src);
-            })
-            .Where(x => x.Icon != null)
-            .ToList();
+        // 其余未固定的运行窗口：合并模式按归一化 GroupKey 叠加，不叠加模式按每个窗口 Hwnd 独立展开
+        List<(string OrderKey, string SlotOrderId, RunningWindowInfo Rep, List<RunningWindowInfo> Windows, List<IntPtr> OrderedHwnds, HashSet<IntPtr> Hwnds, bool IsFg, ImageSource? Icon)> rawEntries;
+        if (groupSameApp)
+        {
+            rawEntries = running
+                .Where(r => !consumedHwnds.Contains(r.Hwnd))
+                .GroupBy(r => string.IsNullOrEmpty(r.GroupKey) ? $"hwnd:{r.Hwnd.ToInt64()}" : r.GroupKey, StringComparer.OrdinalIgnoreCase)
+                .Select(g =>
+                {
+                    var winList = g.ToList();
+                    var rep = winList.FirstOrDefault(x => x.IsForeground) ?? winList[0];
+                    var src = ResolveRunningWindowIcon(rep, iconPixels);
+                    var ord = winList.Select(x => x.Hwnd).ToList();
+                    string sid = string.IsNullOrEmpty(rep.GroupKey) ? $"win:{rep.Hwnd.ToInt64()}" : $"app:{rep.GroupKey.ToLowerInvariant()}";
+                    return (OrderKey: "G|" + g.Key, SlotOrderId: sid, Rep: rep, Windows: winList, OrderedHwnds: ord, Hwnds: ord.ToHashSet(), IsFg: winList.Any(x => x.IsForeground), Icon: src);
+                })
+                .Where(x => x.Icon != null)
+                .ToList();
+        }
+        else
+        {
+            rawEntries = running
+                .Where(r => !consumedHwnds.Contains(r.Hwnd))
+                .Select(r =>
+                {
+                    var src = ResolveRunningWindowIcon(r, iconPixels);
+                    var winList = new List<RunningWindowInfo> { r };
+                    var ord = new List<IntPtr> { r.Hwnd };
+                    string sid = $"win:{r.Hwnd.ToInt64()}";
+                    return (OrderKey: "W|" + r.Hwnd.ToInt64(), SlotOrderId: sid, Rep: r, Windows: winList, OrderedHwnds: ord, Hwnds: new HashSet<IntPtr> { r.Hwnd }, IsFg: r.IsForeground, Icon: src);
+                })
+                .Where(x => x.Icon != null)
+                .ToList();
+        }
 
-        var activeKeys = rawGroups.Select(x => x.Key).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var activeKeys = rawEntries.Select(x => x.OrderKey).ToHashSet(StringComparer.OrdinalIgnoreCase);
         foreach (var stale in _runningOrder.Keys.Where(k => !activeKeys.Contains(k)).ToList())
             _runningOrder.Remove(stale);
-        foreach (var item in rawGroups)
+        foreach (var item in rawEntries)
         {
-            if (!_runningOrder.ContainsKey(item.Key))
-                _runningOrder[item.Key] = ++_runningOrderSeq;
+            if (!_runningOrder.ContainsKey(item.OrderKey))
+                _runningOrder[item.OrderKey] = ++_runningOrderSeq;
         }
-        var otherGroups = rawGroups.OrderBy(x => _runningOrder[x.Key]).ToList();
+        var otherGroups = rawEntries.OrderBy(x => _runningOrder[x.OrderKey]).ToList();
 
-        if (otherGroups.Count > 0 && _config.PinnedApps.Count > 0)
+        var runningDescriptors = new List<(string SlotOrderId, int FallbackOrder, Func<UIElement> Build)>();
+        for (int i = 0; i < otherGroups.Count; i++)
         {
-            AppsPanel.Children.Add(new Border
-            {
-                Width = 1,
-                Height = 20,
-                Background = new SolidColorBrush(palette.DividerColor),
-                Margin = new Thickness(4, 0, 4, 0),
-                VerticalAlignment = VerticalAlignment.Center,
-            });
-        }
+            var item = otherGroups[i];
+            string appName = !string.IsNullOrEmpty(item.Rep.ExePath)
+                ? Path.GetFileNameWithoutExtension(item.Rep.ExePath)
+                : item.Rep.ProcessKey;
+            string label = FormatSlotDisplayLabel(appName, item.Rep.Title, item.Windows.Count);
+            var winItems = item.Windows.Select(w => (w.Hwnd, w.Title)).ToList();
+            bool hasUnreadTitle = !item.IsFg
+                && item.Windows.Any(w => HasUnreadMessageTitleHint(item.Rep.GroupKey, w.Title));
 
-        foreach (var item in otherGroups)
-        {
-            AppsPanel.Children.Add(CreateDockIconButton(
-                title: item.Rep.Title,
+            runningDescriptors.Add((item.SlotOrderId, 10000 + i, () => CreateDockIconButton(
+                displayLabel: label,
                 iconSource: item.Icon,
                 isRunning: true,
                 isForeground: item.IsFg,
+                orderedHwnds: item.OrderedHwnds,
                 hwnds: item.Hwnds,
-                palette: palette,
-                hoverColor: ink.HoverBg,
-                onClick: () => ToggleGroupWindows(item.Hwnds, item.Rep.Hwnd),
-                contextMenu: BuildRunningContextMenu(item.Rep, item.Hwnds)));
+                windowItems: winItems,
+                groupKey: item.Rep.GroupKey,
+                hasTitleUnreadHint: hasUnreadTitle,
+                hoverBrush: sharedHoverBrush,
+                onClick: () =>
+                {
+                    HidePreviewPopupImmediate();
+                    ClearFlashingForHwnds(item.Rep.Hwnd, item.OrderedHwnds);
+                    ToggleGroupWindows(item.OrderedHwnds, item.Rep.Hwnd);
+                },
+                contextMenuFactory: () => BuildRunningContextMenu(item.Rep, item.Windows, item.Hwnds),
+                slotOrderId: item.SlotOrderId,
+                runningOrderKey: item.OrderKey,
+                runningExePath: item.Rep.ExePath,
+                runningAppName: appName)));
+        }
+
+        if (unifiedTrack)
+        {
+            // 统一自由轨道：取消竖线围墙，所有固定与运行图标按用户自由排好的 DockUnifiedOrder 统一排序！
+            var orderRank = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < _config.DockUnifiedOrder.Count; i++)
+            {
+                orderRank[_config.DockUnifiedOrder[i]] = i;
+            }
+
+            var combined = pinnedDescriptors
+                .Concat(runningDescriptors)
+                .OrderBy(x => orderRank.TryGetValue(x.SlotOrderId, out int r) ? r : int.MaxValue)
+                .ThenBy(x => x.FallbackOrder)
+                .ToList();
+
+            foreach (var entry in combined)
+            {
+                AppsPanel.Children.Add(entry.Build());
+            }
+        }
+        else
+        {
+            // 经典分栏模式：左侧固定区 | 右侧运行区
+            foreach (var entry in pinnedDescriptors) AppsPanel.Children.Add(entry.Build());
+            if (runningDescriptors.Count > 0 && pinnedDescriptors.Count > 0)
+            {
+                AppsPanel.Children.Add(new Border
+                {
+                    Width = 1,
+                    Height = Math.Round(20 * scale),
+                    Background = CreateFrozenBrush(ink.DividerColor),
+                    Margin = new Thickness(4, 0, 4, 0),
+                    VerticalAlignment = VerticalAlignment.Center,
+                });
+            }
+            foreach (var entry in runningDescriptors) AppsPanel.Children.Add(entry.Build());
         }
 
         if (preservedScrollOffset > 0)
@@ -1156,83 +2273,184 @@ public partial class DockWindow : Window
         }
     }
 
+    private ImageSource? ResolveRunningWindowIcon(RunningWindowInfo win, double iconPixels)
+    {
+        if (!string.IsNullOrEmpty(win.ExePath))
+        {
+            var src = IconHelper.GetIcon(win.ExePath, _config.HideShortcutArrows, iconPixels);
+            if (src != null) return src;
+        }
+        return null;
+    }
+
+    private static string FormatSlotDisplayLabel(string fallbackName, string? windowTitle, int windowCount)
+    {
+        string baseTitle = !string.IsNullOrWhiteSpace(windowTitle) ? windowTitle.Trim() : fallbackName;
+        if (windowCount >= 2)
+            return $"{baseTitle} ({windowCount} 个窗口)";
+        return baseTitle;
+    }
+
     private UIElement CreateDockIconButton(
-        string title,
+        string displayLabel,
         ImageSource? iconSource,
         bool isRunning,
         bool isForeground,
+        List<IntPtr> orderedHwnds,
         HashSet<IntPtr> hwnds,
-        FenceWindow.GlassPalette palette,
-        Color hoverColor,
+        List<(IntPtr Hwnd, string Title)> windowItems,
+        string groupKey,
+        bool hasTitleUnreadHint,
+        Brush hoverBrush,
         Action onClick,
-        ContextMenu? contextMenu,
-        int pinnedIndex = -1)
+        Func<ContextMenu>? contextMenuFactory,
+        int pinnedIndex = -1,
+        string slotOrderId = "",
+        string runningOrderKey = "",
+        string runningExePath = "",
+        string runningAppName = "")
     {
-        var scale = new ScaleTransform(1, 1);
-        var hoverBrush = new SolidColorBrush(hoverColor);
-        hoverBrush.Freeze();
+        double scale = Math.Clamp(_config.DockScale, 0.70, 1.65);
+        double slotSide = Math.Round(40 * scale);
+        double iconSide = Math.Round(IconSide * scale);
 
-        var activeBg = new SolidColorBrush(Color.FromArgb(62, 255, 255, 255));
-        activeBg.Freeze();
-        var activeBd = new SolidColorBrush(Color.FromArgb(115, 255, 255, 255));
-        activeBd.Freeze();
+        var scaleTx = new ScaleTransform(1, 1);
+        var moveTx = new TranslateTransform(0, 0);
+        var txGroup = new TransformGroup();
+        txGroup.Children.Add(scaleTx);
+        txGroup.Children.Add(moveTx);
+
+        bool useLight = _lastResolvedLightInk;
+        var activeBg = useLight ? FrozenActiveBg : FrozenDarkActiveBg;
+        var activeBd = useLight ? FrozenActiveBd : FrozenDarkActiveBd;
 
         var container = new Border
         {
-            Width = 40,
-            Height = 40,
+            Width = slotSide,
+            Height = slotSide,
             Margin = new Thickness(2, 0, 2, 0),
-            CornerRadius = new CornerRadius(9),
+            CornerRadius = new CornerRadius(Math.Round(9 * scale)),
             Background = isForeground ? activeBg : GlassSurface.HitSurface,
             BorderBrush = isForeground ? activeBd : Brushes.Transparent,
             BorderThickness = new Thickness(1),
             Cursor = Cursors.Hand,
-            ToolTip = title,
-            RenderTransformOrigin = new Point(0.5, 0.5),
-            RenderTransform = scale,
-            ContextMenu = contextMenu,
+            // 开启上方零延迟胶囊提示时关闭原生滞后 ToolTip；关闭胶囊时自动切回原生 ToolTip
+            ToolTip = _config.DockHoverLabelEnabled ? null : displayLabel,
+            RenderTransformOrigin = new Point(0.5, 1.0),
+            RenderTransform = txGroup,
         };
+
+        if (contextMenuFactory != null)
+        {
+            // 按需惰性构建右键菜单 + 点击外部/按 Esc 0ms 秒关 + 关闭即释放内存
+            container.MouseRightButtonUp += (_, e) =>
+            {
+                HidePreviewPopupImmediate();
+                var menu = contextMenuFactory();
+                GlassSurface.OpenContextMenuReliably(this, container, menu);
+                e.Handled = true;
+            };
+        }
 
         var grid = new Grid();
         var img = new Image
         {
-            Width = IconSide,
-            Height = IconSide,
+            Width = iconSide,
+            Height = iconSide,
             Source = iconSource,
             Stretch = Stretch.Uniform,
             VerticalAlignment = VerticalAlignment.Center,
             HorizontalAlignment = HorizontalAlignment.Center,
-            Margin = new Thickness(0, 0, 0, 4),
+            Margin = new Thickness(0, 0, 0, Math.Round(4 * scale)),
         };
         RenderOptions.SetBitmapScalingMode(img, BitmapScalingMode.HighQuality);
         grid.Children.Add(img);
 
         Border? dotRef = null;
+        StackPanel? indicatorHost = null;
         if (isRunning)
         {
-            bool useLight = palette.IsDark || _config.GlassOpacity < 0.52;
-            Color activeDot = useLight ? Color.FromRgb(152, 206, 255) : Color.FromRgb(90, 126, 255);
-            Color idleDot = useLight ? Color.FromArgb(215, 232, 240, 255) : Color.FromArgb(170, 96, 110, 150);
-            dotRef = new Border
+            var activeDot = useLight ? FrozenLightActiveDot : FrozenDarkActiveDot;
+            var idleDot = useLight ? FrozenLightIdleDot : FrozenDarkIdleDot;
+            var dotBrush = isForeground ? activeDot : idleDot;
+
+            indicatorHost = new StackPanel
             {
-                Width = isForeground ? 15 : 5,
-                Height = 3,
-                CornerRadius = new CornerRadius(1.5),
+                Orientation = Orientation.Horizontal,
                 VerticalAlignment = VerticalAlignment.Bottom,
                 HorizontalAlignment = HorizontalAlignment.Center,
                 Margin = new Thickness(0, 0, 0, 2),
-                Background = new SolidColorBrush(isForeground ? activeDot : idleDot),
+                IsHitTestVisible = false,
             };
-            grid.Children.Add(dotRef);
+
+            dotRef = new Border
+            {
+                Width = isForeground ? 14 : 5,
+                Height = 3,
+                CornerRadius = new CornerRadius(1.5),
+                Background = dotBrush,
+            };
+            indicatorHost.Children.Add(dotRef);
+
+            // 同应用叠加 >= 2 个窗口时，追加精致微点直观提示叠加数量（2窗=+1点，3窗+=+2点）
+            int extraDots = Math.Min(2, Math.Max(0, orderedHwnds.Count - 1));
+            for (int d = 0; d < extraDots; d++)
+            {
+                indicatorHost.Children.Add(new Border
+                {
+                    Width = 3,
+                    Height = 3,
+                    CornerRadius = new CornerRadius(1.5),
+                    Margin = new Thickness(2, 0, 0, 0),
+                    Background = dotBrush,
+                    Opacity = 0.85,
+                });
+            }
+            grid.Children.Add(indicatorHost);
         }
+
+        // 应用右上角新消息醒目红点提醒（零注入 ShellHook 闪烁 + 通讯软件后台未读标题联动）
+        double badgeSize = Math.Clamp(Math.Round(9.5 * scale), 7, 14);
+        bool initialShowAlert = _config.DockMessageBadgeEnabled
+            && !isForeground
+            && (hasTitleUnreadHint || HasFlashingHwnd(hwnds));
+        var alertBadge = new Border
+        {
+            Width = badgeSize,
+            Height = badgeSize,
+            CornerRadius = new CornerRadius(badgeSize * 0.5),
+            Background = FrozenAlertRed,
+            BorderBrush = useLight ? FrozenAlertRingDark : FrozenAlertRingLight,
+            BorderThickness = new Thickness(1.5),
+            HorizontalAlignment = HorizontalAlignment.Right,
+            VerticalAlignment = VerticalAlignment.Top,
+            Margin = new Thickness(0, 2, 2, 0),
+            IsHitTestVisible = false,
+            Visibility = initialShowAlert ? Visibility.Visible : Visibility.Collapsed,
+        };
+        grid.Children.Add(alertBadge);
 
         var slot = new DockSlotRef
         {
             Container = container,
+            IconImage = img,
             IndicatorDot = dotRef,
+            IndicatorHost = indicatorHost,
+            AlertBadge = alertBadge,
+            OrderedHwnds = orderedHwnds,
             Hwnds = hwnds,
+            WindowItems = windowItems,
+            DisplayLabel = displayLabel,
+            ScaleTx = scaleTx,
+            MoveTx = moveTx,
             IsForeground = isForeground,
+            HasTitleUnreadHint = hasTitleUnreadHint,
             PinnedIndex = pinnedIndex,
+            GroupKey = groupKey,
+            SlotOrderId = slotOrderId,
+            RunningOrderKey = runningOrderKey,
+            RunningExePath = runningExePath,
+            RunningAppName = runningAppName,
         };
         _slotRefs.Add(slot);
 
@@ -1240,18 +2458,21 @@ public partial class DockWindow : Window
 
         container.MouseEnter += (_, _) =>
         {
-            AnimateScale(scale, 1.16);
+            if (!_config.DockMagnifyEnabled) AnimateScale(scaleTx, 1.14);
             if (!slot.IsForeground) container.Background = hoverBrush;
+            SchedulePreviewForSlot(slot);
         };
         container.MouseLeave += (_, _) =>
         {
-            AnimateScale(scale, 1.0);
+            if (!_config.DockMagnifyEnabled) AnimateScale(scaleTx, 1.0);
             if (!slot.IsForeground) container.Background = GlassSurface.HitSurface;
+            ScheduleHidePreview();
         };
         container.MouseLeftButtonDown += (_, _) =>
         {
             // 按下鼠标瞬间立刻开启 850ms 交互保护期，彻底杜绝鼠标按下到抬起之间因开始菜单失焦回弹导致 Dock 自隐藏
             _dockInteractUntilTick = Environment.TickCount64 + 850;
+            _previewShowTimer.Stop();
         };
         container.MouseLeftButtonUp += (_, e) =>
         {
@@ -1278,25 +2499,80 @@ public partial class DockWindow : Window
         transform.BeginAnimation(ScaleTransform.ScaleYProperty, anim);
     }
 
-    private ContextMenu BuildPinContextMenu(DockPinItem pin, string pinProcessKey, RunningWindowInfo? running, HashSet<IntPtr> hwnds)
+    private void AppendWindowListAndGroupToggle(ContextMenu menu, List<RunningWindowInfo> boundWindows)
+    {
+        if (boundWindows.Count >= 2)
+        {
+            var headerItem = new MenuItem
+            {
+                Header = $"已叠加 {boundWindows.Count} 个窗口（点击直切）",
+                IsEnabled = false,
+            };
+            menu.Items.Add(headerItem);
+            foreach (var w in boundWindows.Take(10))
+            {
+                string shortTitle = w.Title.Length > 34 ? w.Title[..34] + "…" : w.Title;
+                var winItem = new MenuItem
+                {
+                    Header = (w.IsForeground ? "● " : "   ") + shortTitle,
+                };
+                IntPtr targetHwnd = w.Hwnd;
+                winItem.Click += (_, _) => ActivateTargetReliable(targetHwnd);
+                menu.Items.Add(winItem);
+            }
+            menu.Items.Add(new Separator());
+        }
+    }
+
+    private MenuItem BuildGroupToggleMenuItem()
+    {
+        var toggle = new MenuItem
+        {
+            Header = (_config.GroupSameAppWindows ? "✓ " : "   ") + "合并同应用多窗口（取消即独立展开）",
+        };
+        toggle.Click += (_, _) =>
+        {
+            _config.GroupSameAppWindows = !_config.GroupSameAppWindows;
+            _lastStructureSig = string.Empty;
+            _onConfigChanged();
+            ForceRefresh();
+        };
+        return toggle;
+    }
+
+    private ContextMenu BuildPinContextMenu(
+        DockPinItem pin,
+        string pinProcessKey,
+        RunningWindowInfo? running,
+        List<RunningWindowInfo> boundWindows,
+        HashSet<IntPtr> hwnds)
     {
         var menu = new ContextMenu();
+        AppendWindowListAndGroupToggle(menu, boundWindows);
+
         var open = new MenuItem { Header = $"启动 / 切换到 {pin.Name}" };
         open.Click += (_, _) =>
         {
-            if (hwnds.Count > 0) ToggleGroupWindows(hwnds, running?.Hwnd ?? IntPtr.Zero);
+            if (boundWindows.Count > 0) ToggleGroupWindows(boundWindows.Select(x => x.Hwnd).ToList(), running?.Hwnd ?? IntPtr.Zero);
             else LaunchPath(pin.Path);
         };
         menu.Items.Add(open);
 
         if (hwnds.Count > 0)
         {
-            var min = new MenuItem { Header = "最小化窗口" };
+            var min = new MenuItem { Header = hwnds.Count >= 2 ? "全部最小化" : "最小化窗口" };
             min.Click += (_, _) =>
             {
-                IntPtr prevFg = GetForegroundBeforeDockClick();
-                IntPtr target = hwnds.Contains(prevFg) ? prevFg : (running?.Hwnd ?? hwnds.First());
-                Win32.ShowWindowAsync(target, Win32.SW_MINIMIZE);
+                if (hwnds.Count >= 2)
+                {
+                    foreach (var h in hwnds) Win32.ShowWindowAsync(h, Win32.SW_MINIMIZE);
+                }
+                else
+                {
+                    IntPtr prevFg = GetForegroundBeforeDockClick();
+                    IntPtr target = hwnds.Contains(prevFg) ? prevFg : (running?.Hwnd ?? hwnds.First());
+                    Win32.ShowWindowAsync(target, Win32.SW_MINIMIZE);
+                }
             };
             menu.Items.Add(min);
         }
@@ -1306,6 +2582,10 @@ public partial class DockWindow : Window
             menu.Items.Add(BuildAppInputRuleSubMenu(pinProcessKey));
         }
 
+        menu.Items.Add(BuildGroupToggleMenuItem());
+        var openSettingsItem = new MenuItem { Header = "⚙ 打开 GlassDesk 控制中心" };
+        openSettingsItem.Click += (_, _) => _onOpenSettings();
+        menu.Items.Add(openSettingsItem);
         menu.Items.Add(new Separator());
         var unpin = new MenuItem { Header = "从液态 Dock 取消固定" };
         unpin.Click += (_, _) =>
@@ -1318,9 +2598,11 @@ public partial class DockWindow : Window
         return menu;
     }
 
-    private ContextMenu BuildRunningContextMenu(RunningWindowInfo win, HashSet<IntPtr> hwnds)
+    private ContextMenu BuildRunningContextMenu(RunningWindowInfo win, List<RunningWindowInfo> boundWindows, HashSet<IntPtr> hwnds)
     {
         var menu = new ContextMenu();
+        AppendWindowListAndGroupToggle(menu, boundWindows);
+
         if (!string.IsNullOrEmpty(win.ExePath) && File.Exists(win.ExePath))
         {
             var pin = new MenuItem { Header = "固定到液态 Dock" };
@@ -1345,12 +2627,24 @@ public partial class DockWindow : Window
             menu.Items.Add(BuildAppInputRuleSubMenu(win.ProcessKey));
         }
 
-        var min = new MenuItem { Header = "最小化" };
+        menu.Items.Add(BuildGroupToggleMenuItem());
+        var openSettingsItem = new MenuItem { Header = "⚙ 打开 GlassDesk 控制中心" };
+        openSettingsItem.Click += (_, _) => _onOpenSettings();
+        menu.Items.Add(openSettingsItem);
+
+        var min = new MenuItem { Header = hwnds.Count >= 2 ? "全部最小化" : "最小化" };
         min.Click += (_, _) =>
         {
-            IntPtr prevFg = GetForegroundBeforeDockClick();
-            IntPtr target = hwnds.Contains(prevFg) ? prevFg : win.Hwnd;
-            Win32.ShowWindowAsync(target, Win32.SW_MINIMIZE);
+            if (hwnds.Count >= 2)
+            {
+                foreach (var h in hwnds) Win32.ShowWindowAsync(h, Win32.SW_MINIMIZE);
+            }
+            else
+            {
+                IntPtr prevFg = GetForegroundBeforeDockClick();
+                IntPtr target = hwnds.Contains(prevFg) ? prevFg : win.Hwnd;
+                Win32.ShowWindowAsync(target, Win32.SW_MINIMIZE);
+            }
         };
         menu.Items.Add(min);
         return menu;
@@ -1432,14 +2726,38 @@ public partial class DockWindow : Window
                 if (SharedPidPathCache.Count > 128) SharedPidPathCache.Clear();
                 SharedPidPathCache[pid] = exePath;
             }
-            string procKey = string.IsNullOrEmpty(exePath) ? title : Path.GetFileNameWithoutExtension(exePath);
+            string procKey;
+            if (!string.IsNullOrEmpty(exePath))
+            {
+                procKey = Path.GetFileNameWithoutExtension(exePath);
+            }
+            else
+            {
+                if (!SharedPidNameCache.TryGetValue(pid, out string? pName))
+                {
+                    try
+                    {
+                        using var p = Process.GetProcessById((int)pid);
+                        pName = p.ProcessName;
+                    }
+                    catch
+                    {
+                        pName = string.Empty;
+                    }
+                    if (SharedPidNameCache.Count > 128) SharedPidNameCache.Clear();
+                    SharedPidNameCache[pid] = pName;
+                }
+                procKey = !string.IsNullOrEmpty(pName) ? pName : $"pid_{pid}";
+            }
 
             list.Add(new RunningWindowInfo
             {
                 Hwnd = hwnd,
+                Pid = pid,
                 Title = title,
                 ExePath = exePath,
                 ProcessKey = procKey,
+                GroupKey = NormalizeAppGroupKey(procKey, exePath),
                 IsForeground = hwnd == fg,
             });
             return true;
@@ -1461,17 +2779,46 @@ public partial class DockWindow : Window
         return _lastForegroundHwnd;
     }
 
-    private void ToggleGroupWindows(IReadOnlyCollection<IntPtr> hwnds, IntPtr fallbackHwnd)
+    /// <summary>
+    /// 挑选同应用多窗口轮切时的下一个目标句柄（纯函数，便于单元测试）。
+    /// </summary>
+    internal static IntPtr PickNextCycleWindow(IReadOnlyList<IntPtr> orderedHwnds, IntPtr currentForeground)
+    {
+        if (orderedHwnds.Count < 2) return IntPtr.Zero;
+        int curIdx = -1;
+        for (int i = 0; i < orderedHwnds.Count; i++)
+        {
+            if (orderedHwnds[i] == currentForeground)
+            {
+                curIdx = i;
+                break;
+            }
+        }
+        if (curIdx < 0) return orderedHwnds[0];
+        return orderedHwnds[(curIdx + 1) % orderedHwnds.Count];
+    }
+
+    private void ToggleGroupWindows(IReadOnlyList<IntPtr> orderedHwnds, IntPtr fallbackHwnd)
     {
         IntPtr prevFg = GetForegroundBeforeDockClick();
-        if (prevFg != IntPtr.Zero && hwnds.Contains(prevFg) && !Win32.IsIconic(prevFg))
+        if (prevFg != IntPtr.Zero && orderedHwnds.Contains(prevFg) && !Win32.IsIconic(prevFg))
         {
+            // 若该应用叠加了多个窗口，再点一次智能轮切到同应用下一个窗口；单窗口时直接最小化
+            if (orderedHwnds.Count >= 2)
+            {
+                IntPtr next = PickNextCycleWindow(orderedHwnds, prevFg);
+                if (next != IntPtr.Zero && next != prevFg)
+                {
+                    ActivateTargetReliable(next);
+                    return;
+                }
+            }
             Win32.ShowWindowAsync(prevFg, Win32.SW_MINIMIZE);
             return;
         }
 
         // 优先挑选未最小化且面积最大的主窗口（避开最小化副窗/小壳窗），其次回退到代表窗口
-        IntPtr target = PickBestWindowToActivate(hwnds, fallbackHwnd);
+        IntPtr target = PickBestWindowToActivate(orderedHwnds, fallbackHwnd);
         if (target != IntPtr.Zero)
         {
             ActivateTargetReliable(target);
@@ -1531,19 +2878,25 @@ public partial class DockWindow : Window
             Win32.BringWindowToFrontReliable(targetHwnd);
         }
 
-        int attempts = 0;
-        var retry = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(55) };
-        retry.Tick += (_, _) =>
+        _activateRetryTarget = targetHwnd;
+        _activateRetryAttempts = 0;
+        if (_activateRetryTimer == null)
         {
-            attempts++;
-            if (_closed || !Win32.IsWindow(targetHwnd) || Win32.GetForegroundWindow() == targetHwnd || attempts > 2)
+            _activateRetryTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(55) };
+            _activateRetryTimer.Tick += (_, _) =>
             {
-                retry.Stop();
-                return;
-            }
-            Win32.BringWindowToFrontReliable(targetHwnd);
-        };
-        retry.Start();
+                _activateRetryAttempts++;
+                IntPtr t = _activateRetryTarget;
+                if (_closed || t == IntPtr.Zero || !Win32.IsWindow(t) || Win32.GetForegroundWindow() == t || _activateRetryAttempts > 2)
+                {
+                    _activateRetryTimer.Stop();
+                    return;
+                }
+                Win32.BringWindowToFrontReliable(t);
+            };
+        }
+        _activateRetryTimer.Stop();
+        _activateRetryTimer.Start();
     }
 
     /// <summary>
@@ -1612,24 +2965,28 @@ public partial class DockWindow : Window
 
     private void SchedulePostStartMenuEnsure()
     {
-        int step = 0;
-        var guard = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(75) };
-        guard.Tick += (_, _) =>
+        _postStartMenuStep = 0;
+        if (_postStartMenuGuardTimer == null)
         {
-            step++;
-            if (_closed || step > 3)
+            _postStartMenuGuardTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(75) };
+            _postStartMenuGuardTimer.Tick += (_, _) =>
             {
-                guard.Stop();
-                return;
-            }
-            if (_isPrimary) TrayLayout.EnsurePrimaryClippedIfMerged(checkWorkArea: false);
-            IntPtr h = new WindowInteropHelper(this).Handle;
-            if (h != IntPtr.Zero && Visibility == Visibility.Visible && _lastPhysW > 0 && _lastPhysH > 0)
-            {
-                Win32.SetWindowPos(h, Win32.HWND_TOPMOST, _lastPhysX, _lastPhysY, _lastPhysW, _lastPhysH, Win32.SWP_NOACTIVATE);
-            }
-        };
-        guard.Start();
+                _postStartMenuStep++;
+                if (_closed || _postStartMenuStep > 3)
+                {
+                    _postStartMenuGuardTimer.Stop();
+                    return;
+                }
+                if (_isPrimary) TrayLayout.EnsurePrimaryClippedIfMerged(checkWorkArea: false);
+                IntPtr h = new WindowInteropHelper(this).Handle;
+                if (h != IntPtr.Zero && Visibility == Visibility.Visible && _lastPhysW > 0 && _lastPhysH > 0)
+                {
+                    Win32.SetWindowPos(h, Win32.HWND_TOPMOST, _lastPhysX, _lastPhysY, _lastPhysW, _lastPhysH, Win32.SWP_NOACTIVATE);
+                }
+            };
+        }
+        _postStartMenuGuardTimer.Stop();
+        _postStartMenuGuardTimer.Start();
     }
 
     private void QuickSettingsBtn_Click(object sender, RoutedEventArgs e)
@@ -1695,8 +3052,25 @@ public partial class DockWindow : Window
     protected override void OnClosed(EventArgs e)
     {
         _closed = true;
+        AlertStateChanged -= OnGlobalAlertStateChanged;
+        HidePreviewPopupImmediate();
+        if (_previewPopup != null)
+        {
+            try { _previewPopup.Close(); } catch { }
+            _previewPopup = null;
+        }
+        if (_shellHookRegistered)
+        {
+            IntPtr h = new WindowInteropHelper(this).Handle;
+            if (h != IntPtr.Zero) Win32.DeregisterShellHookWindow(h);
+            _shellHookRegistered = false;
+        }
+        StopMagnifyLoopImmediate();
         StopLockOverflowPopup();
         _refreshTimer.Stop();
+        _previewCloseRefreshTimer?.Stop();
+        _activateRetryTimer?.Stop();
+        _postStartMenuGuardTimer?.Stop();
         if (_isPrimary) TrayLayout.Restore();
         base.OnClosed(e);
     }

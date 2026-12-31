@@ -34,25 +34,109 @@ public partial class ClockWidgetWindow : Window
 
         SourceInitialized += OnSourceInitialized;
 
-        var menu = new ContextMenu();
-        var openSet = new MenuItem { Header = "打开 GlassDesk 颜值与布局设置" };
-        openSet.Click += (_, _) => _onOpenSettings();
-        menu.Items.Add(openSet);
-
-        var hide = new MenuItem { Header = "隐藏桌面极简时钟" };
-        hide.Click += (_, _) =>
+        ClockRoot.MouseRightButtonUp += (_, e) =>
         {
-            _config.ShowDesktopClock = false;
-            _onConfigChanged();
-            Hide();
-        };
-        menu.Items.Add(hide);
-        ContextMenu = menu;
+            var menu = new ContextMenu();
+            var openSet = new MenuItem { Header = "打开 GlassDesk 颜值与布局设置" };
+            openSet.Click += (_, _) => _onOpenSettings();
+            menu.Items.Add(openSet);
 
-        _timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2) };
+            var hide = new MenuItem { Header = "隐藏桌面极简时钟" };
+            hide.Click += (_, _) =>
+            {
+                _config.ShowDesktopClock = false;
+                _onConfigChanged();
+                Hide();
+            };
+            menu.Items.Add(hide);
+            GlassSurface.OpenContextMenuReliably(this, ClockRoot, menu, () => SyncAboveDesktopHost(Win32.FindDesktopHostWindow()));
+            e.Handled = true;
+        };
+
+        // 大时钟仅显示到分钟，5 秒检查一次比 2 秒再降 60% 后台 UI 唤醒
+        _timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(5) };
         _timer.Tick += (_, _) => UpdateClock();
         _timer.Start();
+        ApplyVisualStyle();
         UpdateClock();
+    }
+
+    public void ApplyVisualStyle()
+    {
+        var timeFam = FontStyleHelper.GetFontFamily(_config.FontPreset, preferLatinDigits: true);
+        var dateFam = FontStyleHelper.GetFontFamily(_config.FontPreset, preferLatinDigits: false);
+        var dateWeight = FontStyleHelper.ResolvePrimaryWeight(_config.FontPreset, _config.FontClarityMode);
+        bool crispOrOutline = FontStyleHelper.NormalizeClarityMode(_config.FontClarityMode) != "clean";
+
+        TimeText.FontFamily = timeFam;
+        TimeShadowText.FontFamily = timeFam;
+        TimeText.FontWeight = crispOrOutline ? FontWeights.SemiBold : FontWeights.Normal;
+        TimeShadowText.FontWeight = TimeText.FontWeight;
+
+        DateText.FontFamily = dateFam;
+        DateShadowText.FontFamily = dateFam;
+        DateText.FontWeight = dateWeight;
+        DateShadowText.FontWeight = dateWeight;
+
+        var basePalette = FenceWindow.GetThemePalette(_config.ThemePreset);
+        bool useLight = GlassSurface.ResolveUseLightInk(
+            basePalette.IsDark, 0.0, _config.DockInkMode, _lastSampledBgLuminance, _lastResolvedLightInk);
+        _lastResolvedLightInk = useLight;
+        ApplyClockInk(useLight);
+    }
+
+    private double _lastSampledBgLuminance = -1;
+    private bool _lastResolvedLightInk;
+    private long _lastBgSampleTick;
+
+    private void ApplyClockInk(bool useLightInk)
+    {
+        static System.Windows.Media.SolidColorBrush Frozen(System.Windows.Media.Color c)
+        {
+            var b = new System.Windows.Media.SolidColorBrush(c);
+            b.Freeze();
+            return b;
+        }
+        if (useLightInk)
+        {
+            TimeText.Foreground = Frozen(System.Windows.Media.Colors.White);
+            DateText.Foreground = Frozen(System.Windows.Media.Color.FromRgb(248, 246, 255));
+            TimeShadowText.Foreground = Frozen(System.Windows.Media.Color.FromArgb(95, 18, 12, 42));
+            DateShadowText.Foreground = Frozen(System.Windows.Media.Color.FromArgb(105, 18, 12, 42));
+        }
+        else
+        {
+            TimeText.Foreground = Frozen(System.Windows.Media.Color.FromRgb(22, 16, 44));
+            DateText.Foreground = Frozen(System.Windows.Media.Color.FromRgb(42, 32, 72));
+            TimeShadowText.Foreground = Frozen(System.Windows.Media.Color.FromArgb(160, 255, 255, 255));
+            DateShadowText.Foreground = Frozen(System.Windows.Media.Color.FromArgb(175, 255, 255, 255));
+        }
+    }
+
+    public void SampleWallpaperLuminanceIfNeeded(bool force = false)
+    {
+        if (!_config.ShowDesktopClock) return;
+        if (!string.Equals(_config.DockInkMode, "auto", StringComparison.OrdinalIgnoreCase)) return;
+        long now = Environment.TickCount64;
+        if (!force && now - _lastBgSampleTick < 6000) return;
+        _lastBgSampleTick = now;
+
+        IntPtr hwnd = new WindowInteropHelper(this).Handle;
+        if (hwnd == IntPtr.Zero || !Win32.GetWindowRect(hwnd, out var rect)) return;
+
+        double lum = GlassSurface.TrySampleDesktopBackgroundLuminance(
+            rect.Left, rect.Top, Math.Max(40, rect.Width), Math.Max(40, rect.Height), (uint)Environment.ProcessId);
+        if (lum < 0) return;
+
+        var basePalette = FenceWindow.GetThemePalette(_config.ThemePreset);
+        bool prev = _lastResolvedLightInk;
+        _lastSampledBgLuminance = lum;
+        bool next = GlassSurface.ResolveUseLightInk(basePalette.IsDark, 0.0, _config.DockInkMode, lum, prev);
+        if (next != prev)
+        {
+            _lastResolvedLightInk = next;
+            ApplyClockInk(next);
+        }
     }
 
     private bool _allowingZSync;
@@ -63,11 +147,13 @@ public partial class ClockWidgetWindow : Window
     private void OnSourceInitialized(object? sender, EventArgs e)
     {
         IntPtr hwnd = new WindowInteropHelper(this).Handle;
+        _lastResolvedLightInk = FenceWindow.GetThemePalette(_config.ThemePreset).IsDark;
         Win32.MakeToolWindow(hwnd, noActivate: true);
         SyncAboveDesktopHost(Win32.FindDesktopHostWindow());
         var source = HwndSource.FromHwnd(hwnd);
         source?.AddHook(WndProc);
         Deactivated += (_, _) => { if (_isDragging) EndManualDrag(); };
+        Dispatcher.BeginInvoke(DispatcherPriority.Loaded, () => SampleWallpaperLuminanceIfNeeded(force: true));
     }
 
     public void SyncAboveDesktopHost(IntPtr desktopHost)
@@ -86,6 +172,7 @@ public partial class ClockWidgetWindow : Window
         {
             _allowingZSync = false;
         }
+        SampleWallpaperLuminanceIfNeeded(force: false);
     }
 
     private IntPtr WndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
@@ -179,7 +266,11 @@ public partial class ClockWidgetWindow : Window
             _onConfigChanged();
         }
         IntPtr hwnd = new WindowInteropHelper(this).Handle;
-        if (hwnd != IntPtr.Zero) Win32.SendToDesktopBottom(hwnd);
+        if (hwnd != IntPtr.Zero)
+        {
+            Win32.SendToDesktopBottom(hwnd);
+            SampleWallpaperLuminanceIfNeeded(force: true);
+        }
     }
 
     protected override void OnClosed(EventArgs e)

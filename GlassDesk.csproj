@@ -8,10 +8,10 @@
     <UseWindowsForms>true</UseWindowsForms>
     <AssemblyName>GlassDesk</AssemblyName>
     <Product>GlassDesk</Product>
-    <Description>零 DLL 注入的 Windows 11 液态玻璃桌面收纳、双屏悬浮 Dock 与智能输入法记忆工具</Description>
-    <Version>1.0.0</Version>
-    <AssemblyVersion>1.0.0.0</AssemblyVersion>
-    <FileVersion>1.0.0.0</FileVersion>
+    <Description>零 DLL 注入的 Windows 10 / 11 液态玻璃桌面收纳、双屏悬浮 Dock 与智能输入法记忆工具</Description>
+    <Version>1.1.0</Version>
+    <AssemblyVersion>1.1.0.0</AssemblyVersion>
+    <FileVersion>1.1.0.0</FileVersion>
     <RootNamespace>GlassDesk</RootNamespace>
     <StartupObject>GlassDesk.Program</StartupObject>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>

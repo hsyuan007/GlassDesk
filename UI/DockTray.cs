@@ -92,8 +92,10 @@ public partial class DockWindow
                 return items.Select(i => (Button: i, Image: TrayImages.Get(i))).ToList();
             });
             if (_closed || generation != _generation || !_integrate) return;
-            if (!snapshot.Any(x => x.Button.Kind is "app" or "more")) { UseSystemBar(); return; }
-            var signature = string.Join("|", snapshot.Select(x => $"{x.Button.Id}:{x.Button.Name}:{x.Image?.GetHashCode()}"));
+            // Win11 需读到托盘项再合并；Win10 若系统托盘全收起或无图标时也允许合并隐藏原生任务栏避免双底栏重叠
+            if (Win32.IsWindows11 && !snapshot.Any(x => x.Button.Kind is "app" or "more")) { UseSystemBar(); return; }
+            // 用稳定的「是否已有图」状态替代易变的 GetHashCode，彻底消除每 45 秒无意义重建整条托盘与整条 Dock 缓冲
+            var signature = string.Join("|", snapshot.Select(x => $"{x.Button.Id}:{x.Button.Name}:{(x.Image != null ? '1' : '0')}"));
             bool wasMerged = TrayLayout.Merged;
             bool changed = signature != _traySignature || !wasMerged;
             if (changed)
@@ -144,6 +146,7 @@ public partial class DockWindow
 
         TrayPanel.Visibility = _buttons.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
         TrayPanel.Children.Clear();
+        _rightTrayAnimItems.Clear();
         _moreCell = null;
         _imeCell = null;
         _imeTextBlock = null;
@@ -151,8 +154,13 @@ public partial class DockWindow
         var ink = GetDockInk(palette);
         var fg = new SolidColorBrush(ink.Primary);
         fg.Freeze();
-        var hover = new SolidColorBrush(ink.HoverBg);
-        hover.Freeze();
+
+        double scale = Math.Clamp(_config.DockScale, 0.70, 1.65);
+        double cellW = Math.Round(28 * scale);
+        double cellH = Math.Round(36 * scale);
+        double trayIconSide = Math.Round(16 * scale);
+        double symbolFontSize = Math.Clamp(Math.Round(15 * scale), 11, 24);
+        double textFontSize = Math.Clamp(Math.Round(13 * scale), 10, 20);
 
         bool hasIme = false;
         foreach (var (item, icon) in _buttons)
@@ -165,26 +173,40 @@ public partial class DockWindow
                 hasIme = true;
             }
             string title = string.IsNullOrEmpty(item.Name) ? "通知区图标" : item.Name;
+            var scaleTx = new ScaleTransform(1, 1);
+            var moveTx = new TranslateTransform(0, 0);
+            var txGroup = new TransformGroup();
+            txGroup.Children.Add(scaleTx);
+            txGroup.Children.Add(moveTx);
+
             var cell = new Border
             {
-                Width = 28,
-                Height = 36,
-                CornerRadius = new CornerRadius(7),
+                Width = cellW,
+                Height = cellH,
+                CornerRadius = new CornerRadius(Math.Round(7 * scale)),
                 Background = GlassSurface.HitSurface,
                 Cursor = Cursors.Hand,
                 ToolTip = title,
                 Focusable = true,
                 SnapsToDevicePixels = true,
+                RenderTransformOrigin = new Point(0.5, 1.0),
+                RenderTransform = txGroup,
             };
             AutomationProperties.SetName(cell, title);
-            cell.MouseEnter += (_, _) => cell.Background = hover;
-            cell.MouseLeave += (_, _) => cell.Background = GlassSurface.HitSurface;
+            _rightTrayAnimItems.Add(new RightAnimSlot
+            {
+                Element = cell,
+                ScaleTx = scaleTx,
+                MoveTx = moveTx,
+                // 中/英纯文字格锁定 1:1 像素渲染不缩放，彩色图标与矢量符号做轻弹微跃
+                AllowScale = item.Kind != "ime",
+            });
             if (icon != null)
             {
                 var img = new Image
                 {
-                    Width = 16,
-                    Height = 16,
+                    Width = trayIconSide,
+                    Height = trayIconSide,
                     Source = icon,
                     Stretch = Stretch.Uniform,
                     HorizontalAlignment = HorizontalAlignment.Center,
@@ -206,13 +228,15 @@ public partial class DockWindow
                     _ => System.Globalization.StringInfo.GetNextTextElement(title),
                 };
                 bool symbol = item.Kind is "more" or "privacy" or "network";
+                var textFontFam = FontStyleHelper.GetFontFamily(_config.FontPreset, preferLatinDigits: false);
+                var textWeight = FontStyleHelper.ResolvePrimaryWeight(_config.FontPreset, _config.FontClarityMode);
                 var tb = new TextBlock
                 {
                     Text = glyph,
                     Foreground = fg,
-                    FontSize = symbol ? 15 : 13,
-                    FontWeight = symbol ? FontWeights.Normal : FontWeights.SemiBold,
-                    FontFamily = symbol ? new FontFamily("Segoe Fluent Icons, Segoe MDL2 Assets") : FontFamily,
+                    FontSize = symbol ? symbolFontSize : textFontSize,
+                    FontWeight = symbol ? FontWeights.Normal : textWeight,
+                    FontFamily = symbol ? new FontFamily("Segoe Fluent Icons, Segoe MDL2 Assets") : textFontFam,
                     HorizontalAlignment = HorizontalAlignment.Center,
                     VerticalAlignment = VerticalAlignment.Center,
                 };
@@ -250,6 +274,7 @@ public partial class DockWindow
             if (item.Kind == "more") _moreCell = cell;
             TrayPanel.Children.Add(cell);
         }
+        MarkMagnifyLayoutDirty();
     }
 
     private async void Trigger(Item item, Border cell, bool context)
@@ -290,6 +315,16 @@ public partial class DockWindow
         }
     }
 
+    /// <summary>
+    /// 兼容 Win11 (TopLevelWindowForOverflowXamlIsland) 与 Win10 (NotifyIconOverflowWindow) 托盘溢出框句柄查找。
+    /// </summary>
+    private static IntPtr FindTrayOverflowWindow()
+    {
+        IntPtr h = Win32.FindWindow("TopLevelWindowForOverflowXamlIsland", null);
+        if (h != IntPtr.Zero) return h;
+        return Win32.FindWindow("NotifyIconOverflowWindow", null);
+    }
+
     private void StartOverflowGuardTimer()
     {
         _overflowGuardTimer?.Stop();
@@ -302,7 +337,7 @@ public partial class DockWindow
                 StopLockOverflowPopup();
                 return;
             }
-            IntPtr popup = Win32.FindWindow("TopLevelWindowForOverflowXamlIsland", null);
+            IntPtr popup = FindTrayOverflowWindow();
             if (popup != IntPtr.Zero && Win32.IsWindowVisible(popup))
             {
                 unseenCount = 0;
@@ -399,7 +434,7 @@ public partial class DockWindow
         _overflowMinY = (screen?.Bounds.Top ?? 0) + 4;
         _overflowLockUntil = Environment.TickCount64 + 60000;
 
-        _overflowHwnd = Win32.FindWindow("TopLevelWindowForOverflowXamlIsland", null);
+        _overflowHwnd = FindTrayOverflowWindow();
         if (_overflowHwnd != IntPtr.Zero)
         {
             // 禁用溢出窗飞入过渡动画，杜绝首帧在右下角闪现再瞬移
@@ -438,7 +473,7 @@ public partial class DockWindow
 
         if (_overflowHwnd == IntPtr.Zero)
         {
-            _overflowHwnd = Win32.FindWindow("TopLevelWindowForOverflowXamlIsland", null);
+            _overflowHwnd = FindTrayOverflowWindow();
         }
 
         if (hwnd == _overflowHwnd)

@@ -70,6 +70,7 @@ internal static class TrayLayout
             if (GetProp(bar, LegacyTag) == pid) ReleaseBar(bar, pid, LegacyTag);
         }
         RestoreWorkAreasFromGuardFile(pid);
+        TaskbarManager.RestoreDesktopIconsIfGuarded(pid);
     }
 
     private static List<IntPtr> EnumerateAllTaskbars()

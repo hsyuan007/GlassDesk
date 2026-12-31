@@ -421,31 +421,46 @@ public sealed class SmartInputService : IDisposable
         }
     }
 
+    private DispatcherTimer? _verifyTimer;
+    private IntPtr _pendingVerifyHwnd;
+    private InputTarget _pendingVerifyTarget;
+    private bool _pendingVerifyRetry;
+
     private void ScheduleFollowUpVerify(IntPtr hwnd, InputTarget target, bool applyRetry)
     {
-        var timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(45) };
-        timer.Tick += (_, _) =>
+        _pendingVerifyHwnd = hwnd;
+        _pendingVerifyTarget = target;
+        _pendingVerifyRetry = applyRetry;
+        if (_verifyTimer == null)
         {
-            timer.Stop();
-            if (_disposed) return;
-            // 全部跨进程 IME 状态检测均放到后台线程，确保主 UI 线程 0ms 零阻塞
-            _ = Task.Run(() =>
+            _verifyTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(45) };
+            _verifyTimer.Tick += (_, _) =>
             {
+                _verifyTimer.Stop();
                 if (_disposed) return;
-                bool isZh = IsWindowInChineseModeBlocking(hwnd);
-                if (applyRetry && Win32.GetForegroundWindow() == hwnd)
+                IntPtr h = _pendingVerifyHwnd;
+                InputTarget tgt = _pendingVerifyTarget;
+                bool retry = _pendingVerifyRetry;
+                // 全部跨进程 IME 状态检测均放到后台线程，确保主 UI 线程 0ms 零阻塞
+                _ = Task.Run(() =>
                 {
-                    if ((target == InputTarget.English && isZh) || (target == InputTarget.Chinese && !isZh))
+                    if (_disposed) return;
+                    bool isZh = IsWindowInChineseModeBlocking(h);
+                    if (retry && Win32.GetForegroundWindow() == h)
                     {
-                        ApplyTargetToWindow(hwnd, target);
-                        isZh = target == InputTarget.Chinese;
+                        if ((tgt == InputTarget.English && isZh) || (tgt == InputTarget.Chinese && !isZh))
+                        {
+                            ApplyTargetToWindow(h, tgt);
+                            isZh = tgt == InputTarget.Chinese;
+                        }
                     }
-                }
-                _cachedChineseSubModeIsEnglish = IsWindowLayoutChineseFast(hwnd) && !isZh;
-                InputStateChanged?.Invoke();
-            });
-        };
-        timer.Start();
+                    _cachedChineseSubModeIsEnglish = IsWindowLayoutChineseFast(h) && !isZh;
+                    InputStateChanged?.Invoke();
+                });
+            };
+        }
+        _verifyTimer.Stop();
+        _verifyTimer.Start();
     }
 
     internal static InputTarget ClassifyTarget(
@@ -786,6 +801,7 @@ public sealed class SmartInputService : IDisposable
     {
         if (_disposed) return;
         _disposed = true;
+        _verifyTimer?.Stop();
         if (_fgHook != IntPtr.Zero)
         {
             Win32.UnhookWinEvent(_fgHook);

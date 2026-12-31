@@ -11,7 +11,7 @@ using GlassDesk.UI;
 namespace GlassDesk;
 
 /// <summary>
-/// GlassDesk v1.0.0 主应用入口：支持主/副多屏液态 Dock 联动、单实例唤醒护栏与零内存泄漏托盘合并。
+/// GlassDesk v1.1.0 主应用入口：支持主/副多屏液态 Dock 联动、单实例唤醒护栏与零内存泄漏托盘合并。
 /// </summary>
 public partial class App : System.Windows.Application
 {
@@ -33,6 +33,8 @@ public partial class App : System.Windows.Application
     private bool _pendingConfigSave;
     private string _dockScreenSig = string.Empty;
     private IntPtr _cachedDesktopHost;
+    private System.Windows.Threading.DispatcherTimer? _postFgDesktopRecheckTimer;
+    private System.Windows.Threading.DispatcherTimer? _idleMemoryTrimTimer;
     private int _lastItemCount;
 
     protected override void OnStartup(StartupEventArgs e)
@@ -86,7 +88,7 @@ public partial class App : System.Windows.Application
         };
 
         var (workW, workH) = GetPrimaryLogicalSize();
-        Log($"Startup v1.0.0 (ZeroGpuSoftwareOnly) screens={Forms.Screen.AllScreens.Length}, primary={workW}x{workH}");
+        Log($"Startup v1.1.0 (ZeroGpuSoftwareOnly, os={(GlassDesk.Interop.Win32.IsWindows11 ? "Win11" : "Win10")}) screens={Forms.Screen.AllScreens.Length}, primary={workW}x{workH}");
         _config = ConfigStore.LoadOrCreate(workW, workH);
         ClampFencesIntoPrimaryScreen(workW, workH);
         _config.StartWithWindows = TaskbarManager.IsAutoStartEnabled() || _config.StartWithWindows;
@@ -109,20 +111,40 @@ public partial class App : System.Windows.Application
         };
         _smartInput.ForegroundOrShellEvent += (hwnd, isShellWake) =>
         {
-            if (Dispatcher.CheckAccess())
+            void HandleFg()
             {
                 foreach (var d in _dockWindows) d.OnShellOrForegroundEvent(hwnd, isShellWake);
-                if (!isShellWake && GlassDesk.Interop.Win32.IsDesktopForeground()) SyncDesktopLayerNow();
-            }
-            else
-            {
-                Dispatcher.BeginInvoke(() =>
+                if (!isShellWake)
                 {
-                    foreach (var d in _dockWindows) d.OnShellOrForegroundEvent(hwnd, isShellWake);
-                    if (!isShellWake && GlassDesk.Interop.Win32.IsDesktopForeground()) SyncDesktopLayerNow();
-                });
+                    // 双向 0ms 瞬时同步：按 Win+D/回桌面立刻浮到壁纸上方；切回普通软件立刻沉回窗口下方，绝不挡鼠标与标题栏
+                    SyncDesktopLayerNow();
+                    if (!GlassDesk.Interop.Win32.IsDesktopForeground())
+                    {
+                        // 复用单一防抖计时器兜底 Win10 从 Win+D 退回软件后 desktopHost 的短暂延迟回落（零分配）
+                        if (_postFgDesktopRecheckTimer == null)
+                        {
+                            _postFgDesktopRecheckTimer = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromMilliseconds(140) };
+                            _postFgDesktopRecheckTimer.Tick += (_, _) =>
+                            {
+                                _postFgDesktopRecheckTimer.Stop();
+                                SyncDesktopLayerNow();
+                            };
+                        }
+                        _postFgDesktopRecheckTimer.Stop();
+                        _postFgDesktopRecheckTimer.Start();
+                    }
+                }
             }
+
+            if (Dispatcher.CheckAccess()) HandleFg();
+            else Dispatcher.BeginInvoke(HandleFg);
         };
+
+        // 若为全新电脑首次启动，先按本机真实桌面项目智能生成最贴合的分类列表（绝不生搬硬套固定个人分类）
+        if (!_config.CategoriesInitializedFromDesktop)
+        {
+            ApplyAdaptiveCategoriesFromDesktop(clearManualAssignments: false, saveAndRebuild: false);
+        }
 
         SetupTrayIcon();
         SetupClockWidget();
@@ -131,6 +153,7 @@ public partial class App : System.Windows.Application
         _smartInput.Start();
 
         SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
+        SystemEvents.UserPreferenceChanged += OnUserPreferenceChanged;
 
         ApplySystemSwitches(save: false);
 
@@ -138,24 +161,26 @@ public partial class App : System.Windows.Application
         _scanner.StartWatching();
         RefreshDesktopItems();
 
-        // 切回桌面已由 0ms 事件即时触发；平时保底间隔放宽至 1000ms（减少 80% 后台空转唤醒）
+        // 切回桌面已由 0ms WinEvent 即时直驱；平时保底间隔放宽至 2500ms 极限省电
         _cachedDesktopHost = GlassDesk.Interop.Win32.FindDesktopHostWindow();
-        _desktopLayerTimer = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromMilliseconds(1000) };
+        _desktopLayerTimer = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromMilliseconds(2500) };
         _desktopLayerTimer.Tick += (_, _) => SyncDesktopLayerNow();
         _desktopLayerTimer.Start();
         SyncDesktopLayerNow();
 
-        // 启动后 6 秒执行一次轻量垃圾回收，释放 73 项图标冷扫描期的一次性临时托管对象
-        var trimOnce = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromSeconds(6) };
-        trimOnce.Tick += (_, _) =>
+        // 启动后 6 秒首次温和清理冷扫描临时对象，随后每 8 分钟在非游戏空闲态温和整理 Gen2/LOH，防止长时运行内存累积
+        _idleMemoryTrimTimer = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromSeconds(6) };
+        _idleMemoryTrimTimer.Tick += (_, _) =>
         {
-            trimOnce.Stop();
-            GC.Collect(2, GCCollectionMode.Optimized, blocking: false);
+            if (_idleMemoryTrimTimer.Interval < TimeSpan.FromMinutes(1))
+                _idleMemoryTrimTimer.Interval = TimeSpan.FromMinutes(8);
+            if (!DockWindow.IsPrimaryInFullscreenGame)
+                GC.Collect(2, GCCollectionMode.Optimized, blocking: false);
         };
-        trimOnce.Start();
+        _idleMemoryTrimTimer.Start();
 
         var (enHkl, zhHkl) = SmartInputService.DiscoverInstalledLayouts();
-        Log($"Ready v1.0.0: layout={_config.LayoutMode}, theme={_config.ThemePreset}, fences={_fenceWindows.Count}, docks={_dockWindows.Count}, items={_lastItemCount}, autoIme={_config.AutoSwitchInputMethod} (EN=0x{enHkl.ToInt64():X8}, ZH=0x{zhHkl.ToInt64():X8}, mem={_config.AppLastInputMemory.Count}), releaseWorkArea={_config.ReleaseTaskbarWorkArea}");
+        Log($"Ready v1.1.0: layout={_config.LayoutMode}, theme={_config.ThemePreset}, ink={_config.DockInkMode}, group={_config.GroupSameAppWindows}, mag={_config.DockMagnifyEnabled}({_config.DockMagnifyScale:0.00}x), fences={_fenceWindows.Count}, docks={_dockWindows.Count}, items={_lastItemCount}, autoIme={_config.AutoSwitchInputMethod} (EN=0x{enHkl.ToInt64():X8}, ZH=0x{zhHkl.ToInt64():X8}, mem={_config.AppLastInputMemory.Count}), releaseWorkArea={_config.ReleaseTaskbarWorkArea}");
     }
 
     private void SyncDesktopLayerNow()
@@ -163,7 +188,7 @@ public partial class App : System.Windows.Application
         // 主屏全屏游戏中完全静默休眠，绝不触发任何桌面 Z-order 系统调用干扰游戏帧率
         if (DockWindow.IsPrimaryInFullscreenGame) return;
 
-        if (_cachedDesktopHost == IntPtr.Zero || !GlassDesk.Interop.Win32.IsWindowVisible(_cachedDesktopHost))
+        if (!GlassDesk.Interop.Win32.IsValidDesktopHost(_cachedDesktopHost))
             _cachedDesktopHost = GlassDesk.Interop.Win32.FindDesktopHostWindow();
         if (_cachedDesktopHost == IntPtr.Zero) return;
 
@@ -234,6 +259,9 @@ public partial class App : System.Windows.Application
         {
             foreach (var d in _dockWindows) d.ResizeAndReposition(force: true);
         }
+        var (w, h) = GetPrimaryLogicalSize();
+        ClampFencesIntoPrimaryScreen(w, h);
+        foreach (var f in _fenceWindows) f.RefreshConsoleStripForDisplayChange();
         SyncDesktopLayerNow();
     }
 
@@ -295,7 +323,7 @@ public partial class App : System.Windows.Application
     {
         _trayIcon = new Forms.NotifyIcon
         {
-            Text = "GlassDesk v1.0.0 · 液态玻璃桌面与智能输入法",
+            Text = "GlassDesk v1.1.0 · 液态玻璃桌面与智能输入法",
             Icon = CreateGlassTrayIcon(),
             Visible = true,
         };
@@ -388,7 +416,11 @@ public partial class App : System.Windows.Application
                 PinToDock,
                 HideDesktopItem,
                 OpenSettings,
-                DeleteFence);
+                DeleteFence,
+                RenameCategory,
+                CreateCategory,
+                DeleteCategory,
+                HandleDesktopFilesChanged);
             win.Show();
             _fenceWindows.Add(win);
         }
@@ -480,15 +512,99 @@ public partial class App : System.Windows.Application
         RefreshDesktopItems();
     }
 
+    private void RenameCategory(string categoryId, string newTitle)
+    {
+        if (!ConfigStore.RenameCategory(_config, categoryId, newTitle)) return;
+        SaveConfig();
+        foreach (var win in _fenceWindows) win.ApplyVisualStyle(rebuildItems: true);
+        _settingsWindow?.SyncFromConfig(_lastItemCount);
+    }
+
+    private CategoryDef? CreateCategory(string title, FenceConfig? hostFence)
+    {
+        int prevFenceCount = _config.Fences.Count;
+        var created = ConfigStore.CreateCategory(_config, title, hostFence);
+        if (created == null) return null;
+        SaveConfig();
+        if (_config.Fences.Count != prevFenceCount)
+            RebuildFenceWindows();
+        RefreshDesktopItems();
+        _settingsWindow?.SyncFromConfig(_lastItemCount);
+        return created;
+    }
+
+    private void DeleteCategory(string categoryId)
+    {
+        int prevFenceCount = _config.Fences.Count;
+        if (!ConfigStore.DeleteCategory(_config, categoryId)) return;
+        SaveConfig();
+        if (_config.Fences.Count != prevFenceCount)
+            RebuildFenceWindows();
+        RefreshDesktopItems();
+        _settingsWindow?.SyncFromConfig(_lastItemCount);
+    }
+
+    private void HandleDesktopFilesChanged(string? oldFileName, string? newFileName, string? targetCategoryId)
+    {
+        if (!string.IsNullOrWhiteSpace(oldFileName))
+        {
+            if (_config.ItemAssignments.Remove(oldFileName, out var oldCat) && !string.IsNullOrWhiteSpace(newFileName))
+                _config.ItemAssignments[newFileName] = oldCat;
+            else if (!string.IsNullOrWhiteSpace(newFileName) && !string.IsNullOrWhiteSpace(targetCategoryId))
+                _config.ItemAssignments[newFileName] = targetCategoryId;
+        }
+        else if (!string.IsNullOrWhiteSpace(newFileName) && !string.IsNullOrWhiteSpace(targetCategoryId))
+        {
+            _config.ItemAssignments[newFileName] = targetCategoryId;
+        }
+        SaveConfig();
+        RefreshDesktopItems();
+    }
+
     private void SwitchLayoutMode(string layoutMode)
     {
         var (w, h) = GetPrimaryLogicalSize();
         _config.LayoutMode = layoutMode;
-        _config.Fences = ConfigStore.BuildFencesForLayout(layoutMode, w, h);
+        _config.Fences = ConfigStore.BuildFencesForLayout(
+            layoutMode, w, h, _config.IconSize, _config.ConsoleStripShowCardNames,
+            _config.ConsoleStripIconSize, _config.ConsoleStripVisibleCount,
+            _config.ConsoleStripHeaderFontSize, _config.ConsoleStripAppNameFontSize,
+            _config.Categories);
         SaveConfig();
         RebuildFenceWindows();
         RefreshDesktopItems();
         _settingsWindow?.SyncFromConfig(_lastItemCount);
+    }
+
+    /// <summary>
+    /// 按当前电脑的真实桌面文件与软件，动态生成最贴合该电脑的分类并重排当前布局（老配置可手动点击一键重分类触发）。
+    /// </summary>
+    private void ApplyAdaptiveCategoriesFromDesktop(bool clearManualAssignments, bool saveAndRebuild)
+    {
+        if (clearManualAssignments) _config.ItemAssignments.Clear();
+        var rawEntries = _scanner.Scan(_config);
+        var adaptive = DesktopScanner.BuildAdaptiveCategories(rawEntries);
+        _config.Categories = adaptive;
+        _config.CategoriesInitializedFromDesktop = true;
+
+        var (w, h) = GetPrimaryLogicalSize();
+        _config.Fences = ConfigStore.BuildFencesForLayout(
+            _config.LayoutMode, w, h, _config.IconSize, _config.ConsoleStripShowCardNames,
+            _config.ConsoleStripIconSize, _config.ConsoleStripVisibleCount,
+            _config.ConsoleStripHeaderFontSize, _config.ConsoleStripAppNameFontSize,
+            _config.Categories);
+
+        if (saveAndRebuild)
+        {
+            SaveConfig();
+            RebuildFenceWindows();
+            RefreshDesktopItems();
+            _settingsWindow?.SyncFromConfig(_lastItemCount);
+        }
+        else
+        {
+            SaveConfig();
+        }
     }
 
     private void SetAllCollapsed(bool collapsed)
@@ -500,6 +616,7 @@ public partial class App : System.Windows.Application
     private void ApplyVisuals(bool rebuildItems)
     {
         SaveConfigDebounced();
+        _clockWindow?.ApplyVisualStyle();
         foreach (var win in _fenceWindows) win.ApplyVisualStyle(rebuildItems);
         foreach (var dock in _dockWindows) dock.ApplyVisualStyle(rebuildItems);
     }
@@ -511,6 +628,7 @@ public partial class App : System.Windows.Application
 
         if (_clockWindow != null)
         {
+            _clockWindow.ApplyVisualStyle();
             if (_config.ShowDesktopClock) _clockWindow.Show();
             else _clockWindow.Hide();
         }
@@ -563,6 +681,8 @@ public partial class App : System.Windows.Application
             : primary;
 
         var (sx, sy) = GlassDesk.Interop.Win32.GetMonitorDpiScale(target.Bounds.Left + 32, target.Bounds.Top + 32);
+        double targetLogicalW = Math.Max(640, target.Bounds.Width / Math.Max(0.5, sx));
+        double targetLogicalH = Math.Max(480, target.Bounds.Height / Math.Max(0.5, sy));
         int topPhys = Math.Clamp(target.Bounds.Top + (int)Math.Round(54 * sy), target.Bounds.Top + 32, Math.Max(target.Bounds.Top + 32, target.Bounds.Bottom - (int)Math.Round(640 * sy)));
         // 若为竖屏高画布副屏（如 Y=-1997..1443），优先放到与主屏视线齐平的 Y≈40 附近，避免跑到最顶端看不见
         if (target.Bounds.Top < -200 && target.Bounds.Bottom > 800)
@@ -570,13 +690,61 @@ public partial class App : System.Windows.Application
             topPhys = Math.Clamp(24, target.Bounds.Top + 48, target.Bounds.Bottom - (int)Math.Round(640 * sy));
         }
 
+        if (_fenceWindows.All(w => w.IsQuadStripMode))
+        {
+            // 四条独立横条整体移至目标屏时，按目标屏逻辑尺寸重算 2×2（宽屏）或纵向错落（竖屏）排布，绝不叠成一团
+            var planned = ResponsiveLayout.BuildFencesForLayout(
+                "quadstrip", targetLogicalW, targetLogicalH, _config.IconSize, _config.ConsoleStripShowCardNames,
+                _config.ConsoleStripIconSize, _config.ConsoleStripVisibleCount,
+                _config.ConsoleStripHeaderFontSize, _config.ConsoleStripAppNameFontSize);
+            bool tallPortrait = target.Bounds.Top < -200 && target.Bounds.Bottom > 800;
+            for (int i = 0; i < _fenceWindows.Count; i++)
+            {
+                var win = _fenceWindows[i];
+                var plan = planned[Math.Min(i, planned.Count - 1)];
+                win.Width = plan.Width;
+                win.Height = plan.Height;
+                win.Fence.Width = plan.Width;
+                win.Fence.Height = plan.Height;
+                int targetPhysX = target.Bounds.Left + (int)Math.Round(plan.Left * sx);
+                int targetPhysY = tallPortrait
+                    ? Math.Clamp((int)Math.Round(40 + i * (plan.Height + 16) * sy), target.Bounds.Top + 40, target.Bounds.Bottom - (int)Math.Round(plan.Height * sy) - 60)
+                    : target.Bounds.Top + (int)Math.Round(plan.Top * sy);
+                win.MoveToPhysicalPosition(targetPhysX, targetPhysY);
+                win.RefreshConsoleStripForDisplayChange();
+            }
+            return;
+        }
+
         for (int i = 0; i < _fenceWindows.Count; i++)
         {
             var win = _fenceWindows[i];
-            int boxPhysW = (int)Math.Round(win.Fence.Width * sx);
-            int targetPhysX = target.Bounds.Left + Math.Max(20, target.Bounds.Width - boxPhysW - (int)Math.Round(28 * sx));
-            int targetPhysY = topPhys + i * (int)Math.Round(32 * sy);
-            win.MoveToPhysicalPosition(targetPhysX, targetPhysY);
+            if (win.IsConsoleStripMode)
+            {
+                // 跨屏移动 PS4/PS5 横条时按目标屏真实分辨率重算黄金宽度与高度并居中，绝不爆出窄屏/竖屏
+                var m = ResponsiveLayout.ComputeConsoleStripMetrics(
+                    win.IsPs5StripMode, targetLogicalW, targetLogicalH,
+                    _config.ConsoleStripIconSize, _config.ConsoleStripVisibleCount, _config.ConsoleStripShowCardNames,
+                    autoWidthFraction: 1.0,
+                    headerFontPx: _config.ConsoleStripHeaderFontSize,
+                    appNameFontPx: _config.ConsoleStripAppNameFontSize);
+                win.Width = m.WindowWidth;
+                win.Height = m.WindowHeight;
+                win.Fence.Width = m.WindowWidth;
+                win.Fence.Height = m.WindowHeight;
+                int boxPhysW = (int)Math.Round(m.WindowWidth * sx);
+                int targetPhysX = target.Bounds.Left + Math.Max(16, (target.Bounds.Width - boxPhysW) / 2);
+                int targetPhysY = target.Bounds.Top < -200 && target.Bounds.Bottom > 800
+                    ? Math.Clamp(80, target.Bounds.Top + 48, target.Bounds.Bottom - (int)Math.Round(m.WindowHeight * sy) - 60)
+                    : target.Bounds.Top + (int)Math.Round(m.WindowTop * sy);
+                win.MoveToPhysicalPosition(targetPhysX, targetPhysY);
+                win.RefreshConsoleStripForDisplayChange();
+                continue;
+            }
+            int regPhysW = (int)Math.Round(win.Fence.Width * sx);
+            int regX = target.Bounds.Left + Math.Max(20, target.Bounds.Width - regPhysW - (int)Math.Round(28 * sx));
+            int regY = topPhys + i * (int)Math.Round(32 * sy);
+            win.MoveToPhysicalPosition(regX, regY);
         }
     }
 
@@ -591,6 +759,8 @@ public partial class App : System.Windows.Application
                 SwitchLayoutMode,
                 SetAllCollapsed,
                 RefreshDesktopItems,
+                () => ApplyAdaptiveCategoriesFromDesktop(clearManualAssignments: true, saveAndRebuild: true),
+                name => CreateCategory(name, _config.Fences.FirstOrDefault()),
                 MoveFencesToNextScreen,
                 RestoreNativeDesktop,
                 ExitCleanly);
@@ -643,13 +813,28 @@ public partial class App : System.Windows.Application
         foreach (var d in _dockWindows) d.OnExplorerRestarted();
     }
 
+    private void OnUserPreferenceChanged(object? sender, UserPreferenceChangedEventArgs e)
+    {
+        if (e.Category is UserPreferenceCategory.Desktop or UserPreferenceCategory.General or UserPreferenceCategory.Color)
+        {
+            Dispatcher.BeginInvoke(() =>
+            {
+                _clockWindow?.SampleWallpaperLuminanceIfNeeded(force: true);
+                foreach (var f in _fenceWindows) f.SampleWallpaperLuminanceIfNeeded(force: true);
+            });
+        }
+    }
+
     private void ExitCleanly()
     {
         if (_pendingConfigSave) SaveConfig();
         _saveDebounceTimer?.Stop();
         _displayDebounceTimer?.Stop();
         _desktopLayerTimer?.Stop();
+        _postFgDesktopRecheckTimer?.Stop();
+        _idleMemoryTrimTimer?.Stop();
         SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged;
+        SystemEvents.UserPreferenceChanged -= OnUserPreferenceChanged;
         _wakeCts?.Cancel();
         _wakeEvent?.Dispose();
         _scanner.Dispose();

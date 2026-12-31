@@ -15,8 +15,13 @@ namespace GlassDesk.Services;
 internal static class TrayImages
 {
     private sealed record Candidate(string File, string Tip, string Folder, byte[]? Png, Guid Guid, uint? Uid, bool Pinned);
+    private sealed record ExeMeta(string FileStem, string Desc, string Product);
     private static readonly object Gate = new();
-    private static readonly Dictionary<string, ImageSource> Images = new();
+    private static readonly Dictionary<string, ImageSource> Images = new(StringComparer.OrdinalIgnoreCase);
+    // 永久缓存已读取过的 EXE 版本描述（上限 256），杜绝 Win10 下反复对 200+ 进程执行 FileVersionInfo 磁盘读与句柄开销
+    private static readonly Dictionary<string, ExeMeta> ExeMetaCache = new(StringComparer.OrdinalIgnoreCase);
+    // 对无法匹配到进程的托盘项做失败冷却（5 分钟内不再重复全进程枚举），根治长时运行内存/句柄上涨
+    private static readonly Dictionary<string, DateTime> FailedResolveCooldown = new(StringComparer.OrdinalIgnoreCase);
     private static string _lastIds = "";
     private static DateTime _nextRead;
 
@@ -25,34 +30,144 @@ internal static class TrayImages
         var apps = visible.Where(x => x.Kind == "app").ToList();
         lock (Gate)
         {
-            if (apps.Count == 0) { Images.Clear(); _lastIds = ""; return; }
+            if (apps.Count == 0)
+            {
+                Images.Clear();
+                FailedResolveCooldown.Clear();
+                _lastIds = "";
+                return;
+            }
+
+            var currentIds = new HashSet<string>(apps.Select(a => a.Id), StringComparer.OrdinalIgnoreCase);
+            // 仅清理已退出消失的托盘图标，绝不清空已命中的冻结位图反复重解码！
+            foreach (var stale in Images.Keys.Where(k => !currentIds.Contains(k)).ToList())
+                Images.Remove(stale);
+            foreach (var stale in FailedResolveCooldown.Keys.Where(k => !currentIds.Contains(k)).ToList())
+                FailedResolveCooldown.Remove(stale);
+
             string ids = string.Join("|", apps.Select(a => a.Id));
-            if (DateTime.UtcNow >= _nextRead || _lastIds != ids)
+            var now = DateTime.UtcNow;
+            var missing = apps.Where(a => !Images.ContainsKey(a.Id)
+                && (!FailedResolveCooldown.TryGetValue(a.Id, out var until) || now >= until)).ToList();
+
+            bool idsChanged = _lastIds != ids;
+            if (!idsChanged && missing.Count == 0 && now < _nextRead)
+                return;
+
+            _lastIds = ids;
+
+            if (missing.Count > 0)
             {
                 var candidates = ReadIcons();
-                _lastIds = ids;
-                Images.Clear();
-                var handles = GetCandidateWindows(candidates);
-                foreach (var icon in candidates)
+                if (candidates.Count > 0)
                 {
-                    if (Images.Count == apps.Count) break;
-                    foreach (var rect in Locate(icon, handles))
+                    var handles = GetCandidateWindows(candidates);
+                    foreach (var icon in candidates)
                     {
-                        var app = apps.FirstOrDefault(a => a.Bounds.Contains(rect.Left + rect.Width / 2, rect.Top + rect.Height / 2));
-                        if (app != null && !Images.ContainsKey(app.Id) && Decode(icon.Png) is { } png)
-                            Images[app.Id] = png;
+                        if (missing.All(a => Images.ContainsKey(a.Id))) break;
+                        foreach (var rect in Locate(icon, handles))
+                        {
+                            var app = missing.FirstOrDefault(a => !Images.ContainsKey(a.Id)
+                                && a.Bounds.Contains(rect.Left + rect.Width / 2, rect.Top + rect.Height / 2));
+                            if (app != null && Decode(icon.Png) is { } png)
+                                Images[app.Id] = png;
+                        }
+                    }
+
+                    foreach (var app in missing.Where(x => !Images.ContainsKey(x.Id)))
+                    {
+                        var record = candidates.Where(x => Match(x, app.Name) > 0)
+                            .OrderByDescending(x => Match(x, app.Name)).ThenByDescending(x => x.Pinned).FirstOrDefault();
+                        if (record != null && Decode(record.Png) is { } png) Images[app.Id] = png;
                     }
                 }
 
-                foreach (var app in apps.Where(x => !Images.ContainsKey(x.Id)))
+                // Windows 10 无 NotifyIconSettings PNG 缓存：仅针对本次缺失且未在冷却期的图标按运行进程提取一次
+                var unresolved = missing.Where(x => !Images.ContainsKey(x.Id)).ToList();
+                if (unresolved.Count > 0)
                 {
-                    var record = candidates.Where(x => Match(x, app.Name) > 0)
-                        .OrderByDescending(x => Match(x, app.Name)).ThenByDescending(x => x.Pinned).FirstOrDefault();
-                    if (record != null && Decode(record.Png) is { } png) Images[app.Id] = png;
+                    ResolveFromRunningProcesses(unresolved);
+                    foreach (var stillMissing in unresolved.Where(x => !Images.ContainsKey(x.Id)))
+                    {
+                        FailedResolveCooldown[stillMissing.Id] = now.AddMinutes(5);
+                    }
                 }
-                _nextRead = DateTime.UtcNow.AddSeconds(Images.Count < apps.Count ? 12 : 45);
+            }
+            _nextRead = now.AddMinutes(2);
+        }
+    }
+
+    private static void ResolveFromRunningProcesses(List<TrayAutomation.Item> unresolved)
+    {
+        var procInfos = new List<(string ExePath, string FileStem, string Desc, string Product)>();
+        var seenExes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var p in System.Diagnostics.Process.GetProcesses())
+        {
+            try
+            {
+                string exe = Win32.TryGetProcessPath((uint)p.Id);
+                if (string.IsNullOrEmpty(exe) || !seenExes.Add(exe)) continue;
+                if (!ExeMetaCache.TryGetValue(exe, out var meta))
+                {
+                    string stem = Path.GetFileNameWithoutExtension(exe);
+                    string desc = string.Empty, prod = string.Empty;
+                    try
+                    {
+                        var fvi = System.Diagnostics.FileVersionInfo.GetVersionInfo(exe);
+                        desc = (fvi.FileDescription ?? string.Empty).Trim();
+                        prod = (fvi.ProductName ?? string.Empty).Trim();
+                    }
+                    catch { }
+                    meta = new ExeMeta(stem, desc, prod);
+                    if (ExeMetaCache.Count >= 256) ExeMetaCache.Clear();
+                    ExeMetaCache[exe] = meta;
+                }
+                procInfos.Add((exe, meta.FileStem, meta.Desc, meta.Product));
+            }
+            catch { }
+            finally { p.Dispose(); }
+        }
+
+        foreach (var app in unresolved)
+        {
+            string? bestExe = MatchProcessExeForTrayTooltip(app.Name, procInfos);
+            if (!string.IsNullOrEmpty(bestExe))
+            {
+                var icon = IconHelper.GetIcon(bestExe, hideShortcutArrows: true, displayPixels: 32);
+                if (icon != null) Images[app.Id] = icon;
             }
         }
+    }
+
+    internal static string? MatchProcessExeForTrayTooltip(
+        string tooltip,
+        IEnumerable<(string ExePath, string FileStem, string Desc, string Product)> processes)
+    {
+        if (string.IsNullOrWhiteSpace(tooltip)) return null;
+        string tip = tooltip.Trim();
+        int bestScore = 0;
+        string? bestExe = null;
+
+        static int ScoreTerm(string tipText, string term)
+        {
+            if (string.IsNullOrWhiteSpace(term) || term.Length < 2) return 0;
+            if (tipText.Equals(term, StringComparison.OrdinalIgnoreCase)) return term.Length + 40;
+            if (tipText.StartsWith(term, StringComparison.OrdinalIgnoreCase)) return term.Length + 20;
+            if (tipText.Contains(term, StringComparison.OrdinalIgnoreCase)) return term.Length + 8;
+            return 0;
+        }
+
+        foreach (var p in processes)
+        {
+            int s = Math.Max(ScoreTerm(tip, p.Desc), Math.Max(ScoreTerm(tip, p.Product), ScoreTerm(tip, p.FileStem)));
+            if (s > bestScore)
+            {
+                bestScore = s;
+                bestExe = p.ExePath;
+            }
+        }
+        return bestScore >= 10 ? bestExe : null;
     }
 
     internal static ImageSource? Get(TrayAutomation.Item app)
@@ -148,6 +263,8 @@ internal static class TrayImages
             var image = new BitmapImage();
             image.BeginInit();
             image.CacheOption = BitmapCacheOption.OnLoad;
+            // 托盘图标仅以 16~24px 渲染，直接按 32px 解码可避免将 256/512px PNG 解码成大图浪费 98% 内存
+            image.DecodePixelWidth = 32;
             image.StreamSource = stream;
             image.EndInit();
             image.Freeze();

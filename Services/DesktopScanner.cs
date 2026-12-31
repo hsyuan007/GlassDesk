@@ -14,23 +14,47 @@ public sealed class DesktopScanner : IDisposable
 
     private static readonly string[] GameKeywords =
     [
-        "英雄联盟", "wegame", "steam", "epic", "rockstar", "终末地", "鹰角",
-        "apex", "grand theft auto", "gta", "slay the spire", "stardew",
+        "英雄联盟", "lol", "wegame", "steam", "epic", "rockstar", "battle.net", "战网",
+        "ubisoft", "ea app", "origin", "riot", "valorant", "无畏契约", "cs2", "dota",
+        "原神", "崩坏", "星穹铁道", "绝区零", "鸣潮", "终末地", "鹰角", "黑神话",
+        "apex", "grand theft auto", "gta", "slay the spire", "stardew", "minecraft", "roblox",
         "berserker", "khazan", "dispatch", "超英派遣", "消逝的光芒",
-        "三国无双", "艾尔登法环", "黑夜君临", "魔女审判", "uu加速器",
+        "三国无双", "艾尔登法环", "黑夜君临", "魔女审判",
+        "uu加速器", "雷神加速器", "奇游", "biubiu", "迅游", "加速器",
+        "mumu", "雷电模拟器", "夜神模拟器", "蓝叠", "bluestacks", "gameviewer", "网易uu", "taptap",
+    ];
+
+    private static readonly string[] SocialMediaKeywords =
+    [
+        "微信", "wechat", "weixin", "qq", "tim", "企业微信", "wxwork", "钉钉", "dingtalk",
+        "飞书", "feishu", "lark", "discord", "telegram", "slack", "zoom", "腾讯会议", "teams",
+        "wemail", "foxmail", "outlook", "thunderbird", "邮箱",
+        "网易云音乐", "cloudmusic", "qq音乐", "酷狗", "酷我", "spotify", "apple music",
+        "哔哩哔哩", "bilibili", "爱奇艺", "腾讯视频", "优酷", "抖音", "小红书", "斗鱼", "虎牙",
+        "potplayer", "vlc", "mpv", "obs", "剪映", "jianying", "capcut",
     ];
 
     private static readonly string[] DevKeywords =
     [
-        "antigravity", "chatgpt", "claude", "gemini", "cursor", "trae", "visual studio",
-        "code", "rider", "pycharm", "idea", "git", "github", "docker", "postman",
-        "tuanjie", "ue5", "unreal", "unity", "blender", "codex", "terminal",
+        "antigravity", "chatgpt", "claude", "gemini", "cursor", "trae", "豆包", "doubao", "deepseek", "kimi",
+        "visual studio", "vs code", "vscode", "code", "rider", "pycharm", "intellij", "idea", "webstorm", "android studio",
+        "git", "github", "docker", "postman", "apifox", "navicat", "dbeaver", "xshell", "mobaxterm", "termius",
+        "tuanjie", "ue5", "unreal", "unity", "godot", "blender", "figma", "codex", "terminal", "python", "anaconda",
+    ];
+
+    private static readonly string[] OfficeKeywords =
+    [
+        "wps", "word", "excel", "powerpoint", "onenote", "office", "libreoffice",
+        "notion", "obsidian", "typora", "xmind", "印象笔记", "有道云笔记", "腾讯文档", "金山文档",
+        "百度网盘", "阿里云盘", "夸克网盘", "onedrive", "dropbox",
+        "adobe", "photoshop", "premiere", "after effects", "illustrator", "acrobat", "cajviewer", "福昕", "pdf",
+        "新建文件夹", "文档", "笔记", "表格", "报告", "合同", "方案", "gdd", "策划",
     ];
 
     private static readonly string[] DocExtensions =
     [
         ".html", ".htm", ".txt", ".md", ".pdf", ".doc", ".docx", ".xlsx", ".xls",
-        ".pptx", ".csv", ".zip", ".rar", ".7z", ".png", ".jpg", ".jpeg", ".webp",
+        ".pptx", ".ppt", ".csv", ".zip", ".rar", ".7z", ".png", ".jpg", ".jpeg", ".webp",
     ];
 
     public void StartWatching()
@@ -134,6 +158,75 @@ public sealed class DesktopScanner : IDisposable
             .ToList();
     }
 
+    /// <summary>
+    /// 通用语义分类推断：返回标准通用分类键（games / social / office / dev / folders / apps）。
+    /// </summary>
+    internal static string InferSemanticCategory(string fileName, string display, string ext, bool isDir)
+    {
+        string lower = (fileName + " " + display).ToLowerInvariant();
+
+        if (ext.Equals(".url", StringComparison.OrdinalIgnoreCase) && !lower.Contains("wallpaper"))
+            return "games";
+        if (GameKeywords.Any(k => lower.Contains(k)))
+            return "games";
+
+        if (SocialMediaKeywords.Any(k => lower.Contains(k)))
+            return "social";
+
+        if (!isDir && DocExtensions.Contains(ext, StringComparer.OrdinalIgnoreCase))
+            return "office";
+        if (OfficeKeywords.Any(k => lower.Contains(k)))
+            return "office";
+
+        if (DevKeywords.Any(k => lower.Contains(k)))
+            return "dev";
+
+        if (isDir)
+            return "folders";
+
+        return "apps";
+    }
+
+    /// <summary>
+    /// 根据当前用户本机真实桌面项目自动生成最贴切的分类列表：
+    /// 仅保留桌面上真实存在应用的类别，并按数量从多到少排序（保证默认主分类就是该用户最常用的类别，绝不强行写死「游戏库 / 策划文档」）。
+    /// </summary>
+    public static List<CategoryDef> BuildAdaptiveCategories(IReadOnlyList<DesktopEntry> entries)
+    {
+        var catalog = ConfigStore.AdaptiveCategoryCatalog();
+        if (entries.Count == 0)
+        {
+            return
+            [
+                catalog.First(c => c.Id == "apps"),
+                catalog.First(c => c.Id == "office"),
+            ];
+        }
+
+        var counts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        foreach (var e in entries)
+        {
+            string sem = InferSemanticCategory(e.FileName, e.DisplayName, e.Extension, e.IsDirectory);
+            counts[sem] = counts.TryGetValue(sem, out int c) ? c + 1 : 1;
+        }
+
+        var present = catalog
+            .Select((def, idx) => (Def: def, Priority: idx, Count: counts.TryGetValue(def.Id, out int c) ? c : 0))
+            .Where(x => x.Count > 0)
+            .OrderByDescending(x => x.Count)
+            .ThenBy(x => x.Priority)
+            .Select(x => new CategoryDef
+            {
+                Id = x.Def.Id,
+                Title = x.Def.Title,
+                Icon = x.Def.Icon,
+                AccentHex = x.Def.AccentHex,
+            })
+            .ToList();
+
+        return present.Count > 0 ? present : ConfigStore.DefaultCategories();
+    }
+
     internal static string ResolveCategoryId(
         string fileName,
         string display,
@@ -147,37 +240,25 @@ public sealed class DesktopScanner : IDisposable
             return assigned;
         }
 
-        string lower = (fileName + " " + display).ToLowerInvariant();
-        string Pick(string preferred) => validIds.Contains(preferred) ? preferred : (validIds.FirstOrDefault() ?? "dev");
-
-        // 1. 游戏与游戏启动器
-        if (ext.Equals(".url", StringComparison.OrdinalIgnoreCase) && !lower.Contains("wallpaper"))
+        string PickFirst(params string[] preferred)
         {
-            return Pick("games");
-        }
-        if (GameKeywords.Any(k => lower.Contains(k)))
-        {
-            return Pick("games");
+            foreach (var id in preferred)
+            {
+                if (validIds.Contains(id)) return id;
+            }
+            return validIds.FirstOrDefault() ?? "apps";
         }
 
-        // 2. 策划案、文档、压缩包、图片与临时文件夹
-        if (lower.Contains("新建文件夹") || lower.Contains("文档") || lower.Contains("笔记") || lower.Contains("gdd") || lower.Contains("策划"))
+        string sem = InferSemanticCategory(fileName, display, ext, isDir);
+        return sem switch
         {
-            return Pick("docs");
-        }
-        if (!isDir && DocExtensions.Contains(ext, StringComparer.OrdinalIgnoreCase))
-        {
-            return Pick("docs");
-        }
-
-        // 3. 开发工具、AI 与工程文件夹
-        if (DevKeywords.Any(k => lower.Contains(k)) || isDir)
-        {
-            return Pick("dev");
-        }
-
-        // 4. 其余归入社交、影音与系统工具
-        return Pick("tools");
+            "games" => PickFirst("games", "apps", "tools"),
+            "social" => PickFirst("social", "tools", "apps"),
+            "office" => PickFirst("office", "docs", "apps"),
+            "dev" => PickFirst("dev", "apps", "tools"),
+            "folders" => PickFirst("folders", "dev", "office", "docs", "apps"),
+            _ => PickFirst("apps", "tools", "dev", "office"),
+        };
     }
 
     public void StopWatching()

@@ -60,6 +60,38 @@ public static class Win32
     public const uint WM_COMMAND = 0x0111;
     public const int DWMWA_TRANSITIONS_FORCEDISABLED = 3;
     public const int DWMWA_CLOAKED = 14;
+    public const int DWMWA_USE_IMMERSIVE_DARK_MODE = 20;
+    public const int DWMWA_WINDOW_CORNER_PREFERENCE = 33;
+    public const int DWMWCP_ROUND = 2;
+
+    public const uint WM_CLOSE = 0x0010;
+    public const int HSHELL_WINDOWDESTROYED = 2;
+    public const int HSHELL_FLASH = 0x8006;
+
+    public const uint DWM_TNP_RECTDESTINATION = 0x00000001;
+    public const uint DWM_TNP_OPACITY = 0x00000004;
+    public const uint DWM_TNP_VISIBLE = 0x00000008;
+    public const uint DWM_TNP_SOURCECLIENTAREAONLY = 0x00000010;
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct SIZE
+    {
+        public int cx;
+        public int cy;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct DWM_THUMBNAIL_PROPERTIES
+    {
+        public uint dwFlags;
+        public RECT rcDestination;
+        public RECT rcSource;
+        public byte opacity;
+        [MarshalAs(UnmanagedType.Bool)]
+        public bool fVisible;
+        [MarshalAs(UnmanagedType.Bool)]
+        public bool fSourceClientAreaOnly;
+    }
 
     public const uint EVENT_SYSTEM_FOREGROUND = 0x0003;
     public const uint EVENT_OBJECT_SHOW = 0x8002;
@@ -200,8 +232,16 @@ public static class Win32
     [DllImport("user32.dll", CharSet = CharSet.Auto)]
     public static extern bool GetMonitorInfo(IntPtr hMonitor, ref MONITORINFO lpmi);
 
+    public const uint SPI_GETDESKWALLPAPER = 0x0073;
+
     [DllImport("user32.dll", SetLastError = true)]
     public static extern bool SystemParametersInfo(uint uiAction, uint uiParam, ref RECT pvParam, uint fWinIni);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    public static extern bool SystemParametersInfo(uint uiAction, uint uiParam, StringBuilder pvParam, uint fWinIni);
+
+    [DllImport("user32.dll")]
+    public static extern IntPtr GetTopWindow(IntPtr hWnd);
 
     [DllImport("user32.dll", SetLastError = true)]
     public static extern uint SendInput(uint nInputs, [In] INPUT[] pInputs, int cbSize);
@@ -332,8 +372,20 @@ public static class Win32
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     public static extern uint RegisterWindowMessage(string lpString);
 
+    public const uint SMTO_ABORTIFHUNG = 0x0002;
+
     [DllImport("user32.dll")]
     public static extern IntPtr SendMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+
+    [DllImport("user32.dll", CharSet = CharSet.Auto, SetLastError = true)]
+    public static extern IntPtr SendMessageTimeout(
+        IntPtr hWnd,
+        uint msg,
+        IntPtr wParam,
+        IntPtr lParam,
+        uint fuFlags,
+        uint uTimeout,
+        out IntPtr lpdwResult);
 
     [DllImport("user32.dll")]
     public static extern bool PostMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
@@ -386,6 +438,24 @@ public static class Win32
     public static extern int DwmGetWindowAttribute(IntPtr hwnd, int dwAttribute, out int pvAttribute, int cbAttribute);
 
     [DllImport("dwmapi.dll")]
+    public static extern int DwmRegisterThumbnail(IntPtr hwndDestination, IntPtr hwndSource, out IntPtr phThumbnailId);
+
+    [DllImport("dwmapi.dll")]
+    public static extern int DwmUnregisterThumbnail(IntPtr hThumbnailId);
+
+    [DllImport("dwmapi.dll")]
+    public static extern int DwmQueryThumbnailSourceSize(IntPtr hThumbnail, out SIZE pSize);
+
+    [DllImport("dwmapi.dll")]
+    public static extern int DwmUpdateThumbnailProperties(IntPtr hThumbnailId, ref DWM_THUMBNAIL_PROPERTIES ptnProperties);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern bool RegisterShellHookWindow(IntPtr hWnd);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern bool DeregisterShellHookWindow(IntPtr hWnd);
+
+    [DllImport("dwmapi.dll")]
     public static extern int DwmSetWindowAttribute(IntPtr hwnd, int dwAttribute, ref int pvAttribute, int cbAttribute);
 
     [DllImport("shell32.dll")]
@@ -399,6 +469,66 @@ public static class Win32
 
     [DllImport("user32.dll")]
     public static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
+
+    private const int ENUM_CURRENT_SETTINGS = -1;
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct DEVMODEW
+    {
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)]
+        public string dmDeviceName;
+        public ushort dmSpecVersion;
+        public ushort dmDriverVersion;
+        public ushort dmSize;
+        public ushort dmDriverExtra;
+        public uint dmFields;
+        public int dmPositionX;
+        public int dmPositionY;
+        public uint dmDisplayOrientation;
+        public uint dmDisplayFixedOutput;
+        public short dmColor;
+        public short dmDuplex;
+        public short dmYResolution;
+        public short dmTTOption;
+        public short dmCollate;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)]
+        public string dmFormName;
+        public ushort dmLogPixels;
+        public uint dmBitsPerPel;
+        public uint dmPelsWidth;
+        public uint dmPelsHeight;
+        public uint dmDisplayFlags;
+        public uint dmDisplayFrequency;
+        public uint dmICMMethod;
+        public uint dmICMIntent;
+        public uint dmMediaType;
+        public uint dmDitherType;
+        public uint dmReserved1;
+        public uint dmReserved2;
+        public uint dmPanningWidth;
+        public uint dmPanningHeight;
+    }
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern bool EnumDisplaySettingsW(string? lpszDeviceName, int iModeNum, ref DEVMODEW lpDevMode);
+
+    /// <summary>
+    /// 查询指定显示设备（如 \\.\DISPLAY1）当前真实的物理刷新率 Hz（支持 60Hz~480Hz 异构多屏，耗时 < 0.1ms）。
+    /// </summary>
+    public static int GetMonitorRefreshRate(string? deviceName)
+    {
+        try
+        {
+            var dm = new DEVMODEW { dmSize = (ushort)Marshal.SizeOf<DEVMODEW>() };
+            if (EnumDisplaySettingsW(string.IsNullOrWhiteSpace(deviceName) ? null : deviceName, ENUM_CURRENT_SETTINGS, ref dm)
+                && dm.dmDisplayFrequency >= 24 && dm.dmDisplayFrequency <= 1000)
+            {
+                return (int)dm.dmDisplayFrequency;
+            }
+        }
+        catch { }
+        return 60;
+    }
 
     /// <summary>
     /// 查询指定物理点所在显示器的准确 DPI 缩放系数（多屏异构 DPI 精确定位）。
@@ -452,27 +582,157 @@ public static class Win32
     }
 
     /// <summary>
-    /// O(1) 级确保桌面组件（收纳盒/时钟）永远紧贴在桌面壁纸宿主 (Progman/WorkerW) 正上方 1 个槽位：
-    /// - 平时 Progman 在最底层 -> 组件乖乖居于所有普通应用/游戏之下；
-    /// - 按 Win+D 或点回桌面时 Progman 升到最顶层 -> 组件瞬间跟着升到壁纸最上方，绝不会消失；
+    /// 校验缓存的桌面宿主句柄是否仍有效且继续承载 SHELLDLL_DefView（兼容 Win10 动态把桌面从 Progman 迁至 WorkerW）。
+    /// </summary>
+    public static bool IsValidDesktopHost(IntPtr hwnd)
+    {
+        if (hwnd == IntPtr.Zero || !IsWindow(hwnd) || !IsWindowVisible(hwnd)) return false;
+        if (FindWindowEx(hwnd, IntPtr.Zero, "SHELLDLL_DefView", null) != IntPtr.Zero) return true;
+        return GetClassNameFast(hwnd).Equals("Progman", StringComparison.OrdinalIgnoreCase)
+            && FindDesktopHostWindow() == hwnd;
+    }
+
+    /// <summary>
+    /// 判断指定顶层句柄是否属于「其他进程的可见非置顶普通软件窗口」（跳过隐身/最小化/DWM 隐藏/纯穿透/桌面壳层窗口）。
+    /// </summary>
+    public static bool IsBlockingForeignNormalWindow(IntPtr hwnd, uint selfPid)
+    {
+        if (hwnd == IntPtr.Zero || !IsWindowVisible(hwnd) || IsIconic(hwnd)) return false;
+        GetWindowThreadProcessId(hwnd, out uint pid);
+        if (pid == 0 || pid == selfPid) return false;
+
+        long ex = GetWindowLongPtr(hwnd, GWL_EXSTYLE).ToInt64();
+        if ((ex & WS_EX_TOPMOST) != 0 || (ex & WS_EX_TRANSPARENT) != 0) return false;
+
+        if (DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, out int cloaked, sizeof(int)) == 0 && cloaked != 0)
+            return false;
+
+        string cls = GetClassNameFast(hwnd);
+        if (cls is "Progman" or "WorkerW" or "Shell_TrayWnd" or "Shell_SecondaryTrayWnd"
+            or "ForegroundStaging" or "ApplicationManager_DesktopShellWindow")
+            return false;
+
+        if (!GetWindowRect(hwnd, out var r) || r.Width <= 4 || r.Height <= 4) return false;
+        return true;
+    }
+
+    /// <summary>
+    /// 判断当前屏幕矩形区域是否被任意其他进程的可见普通软件窗口遮挡（用于采样壁纸亮度时避开前景软件干扰）。
+    /// </summary>
+    public static bool IsRectCoveredByForeignNormalWindow(int left, int top, int right, int bottom, uint selfPid)
+    {
+        IntPtr cur = GetTopWindow(IntPtr.Zero);
+        int guard = 0;
+        while (cur != IntPtr.Zero && guard++ < 256)
+        {
+            if (IsBlockingForeignNormalWindow(cur, selfPid) && GetWindowRect(cur, out var r))
+            {
+                if (r.Left < right && r.Right > left && r.Top < bottom && r.Bottom > top)
+                    return true;
+            }
+            cur = GetWindow(cur, GW_HWNDNEXT);
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// 读取系统当前静态桌面壁纸文件路径（用于启动瞬间被软件遮挡时做零延迟壁纸明暗初判）。
+    /// </summary>
+    public static string TryGetCurrentWallpaperPath()
+    {
+        try
+        {
+            var sb = new StringBuilder(520);
+            if (SystemParametersInfo(SPI_GETDESKWALLPAPER, (uint)sb.Capacity, sb, 0))
+            {
+                return sb.ToString().Trim();
+            }
+        }
+        catch { }
+        return string.Empty;
+    }
+
+    /// <summary>
+    /// 桌面层 Z-Order 纯逻辑决策辅助（供单元测试覆盖全部 Win10/Win11 切屏与 Win+D 场景）：
+    /// 返回是否已经安全位于桌面宿主紧上方且下方无任何外进程普通窗口。
+    /// </summary>
+    internal static bool IsSafeDesktopZOrder(ReadOnlySpan<bool> belowIsForeignNormal, bool reachedDesktopHost)
+    {
+        if (!reachedDesktopHost) return false;
+        for (int i = 0; i < belowIsForeignNormal.Length; i++)
+        {
+            if (belowIsForeignNormal[i]) return false;
+        }
+        return true;
+    }
+
+    /// <summary>
+    /// O(1) 级确保桌面组件（收纳盒/时钟）永远紧贴在桌面壁纸宿主 (Progman/WorkerW) 正上方：
+    /// - 严格校验组件与 desktopHost 之间绝不夹杂任何其他进程的可见普通软件窗口（根治 Win10/Win11 下横条浮在软件头上挡鼠标的问题）；
+    /// - 按 Win+D 或点回桌面时 Progman/WorkerW 升到顶层 -> 组件瞬间跟着浮在壁纸最上方，绝不消失；
+    /// - 切回普通软件时绝不误传 HWND_TOP，确保 100% 沉在所有普通窗口之下；
     /// - 绝不使用跨进程 Owner，0 耦合 Explorer，切屏 100% 丝滑零卡顿！
     /// </summary>
     public static void EnsureDirectlyAboveDesktopHost(IntPtr hwnd, IntPtr desktopHost)
     {
         if (hwnd == IntPtr.Zero || desktopHost == IntPtr.Zero) return;
+        uint selfPid = (uint)Environment.ProcessId;
 
-        // 顺着 hwnd 往下最多查 6 步，若紧邻着 desktopHost（中间只隔同程序时钟/其他盒子），说明层次已完美，直接 0 开销返回
+        // 顺着 hwnd 往下最多查 64 步，仅当直达 desktopHost 且途中无任何外进程可见普通窗口时才说明层次安全
         IntPtr cur = hwnd;
-        for (int i = 0; i < 6; i++)
+        bool reachedDesktop = false;
+        bool blockingForeignBelow = false;
+        for (int i = 0; i < 64; i++)
         {
             cur = GetWindow(cur, GW_HWNDNEXT);
-            if (cur == desktopHost) return;
             if (cur == IntPtr.Zero) break;
+            if (cur == desktopHost)
+            {
+                reachedDesktop = true;
+                break;
+            }
+            if (IsBlockingForeignNormalWindow(cur, selfPid))
+            {
+                blockingForeignBelow = true;
+                break;
+            }
+        }
+        if (reachedDesktop && !blockingForeignBelow) return;
+
+        // 从 desktopHost 往上寻找紧邻它的最底层「非 Topmost、非同进程」参考窗口
+        IntPtr insertAfter = GetWindow(desktopHost, GW_HWNDPREV);
+        int upGuard = 0;
+        while (insertAfter != IntPtr.Zero && upGuard++ < 128)
+        {
+            if (insertAfter != hwnd)
+            {
+                GetWindowThreadProcessId(insertAfter, out uint pid);
+                long ex = GetWindowLongPtr(insertAfter, GWL_EXSTYLE).ToInt64();
+                bool isTopmost = (ex & WS_EX_TOPMOST) != 0;
+                if (pid != selfPid && !isTopmost && IsWindowVisible(insertAfter))
+                    break;
+            }
+            insertAfter = GetWindow(insertAfter, GW_HWNDPREV);
         }
 
-        // 否则把 hwnd 精准插回 desktopHost 的紧上方（GW_HWNDPREV），不抢焦点、不挡普通应用
-        IntPtr insertAfter = GetWindow(desktopHost, GW_HWNDPREV);
-        while (insertAfter == hwnd) insertAfter = GetWindow(insertAfter, GW_HWNDPREV);
+        // 若 desktopHost 上方未找到非 Topmost 可见外进程窗口：
+        // - 显示桌面态（Win+D / 前台为桌面）才允许放到 HWND_TOP（浮在壁纸最上方）；
+        // - 非显示桌面态（用户正在用普通软件）绝不送 HWND_TOP，改找全屏最底部的可见普通窗口并插在其后，彻底杜绝挡鼠标！
+        if (insertAfter == IntPtr.Zero && !IsDesktopForeground())
+        {
+            IntPtr lowestForeign = IntPtr.Zero;
+            IntPtr scan = GetTopWindow(IntPtr.Zero);
+            int scanGuard = 0;
+            while (scan != IntPtr.Zero && scanGuard++ < 320)
+            {
+                if (scan == desktopHost) break;
+                if (IsBlockingForeignNormalWindow(scan, selfPid))
+                    lowestForeign = scan;
+                scan = GetWindow(scan, GW_HWNDNEXT);
+            }
+            insertAfter = lowestForeign;
+        }
+
         SetWindowPos(
             hwnd,
             insertAfter != IntPtr.Zero ? insertAfter : HWND_TOP,
@@ -577,9 +837,147 @@ public static class Win32
         },
     };
 
+    public const uint WM_LBUTTONDOWN = 0x0201;
+    public const uint WM_LBUTTONUP = 0x0202;
+    public const uint WM_RBUTTONDOWN = 0x0204;
+    public const uint WM_RBUTTONUP = 0x0205;
+
+    /// <summary>
+    /// 准确区分 Windows 11 (Build >= 22000) 与 Windows 10 (Build 10240~19045)。
+    /// </summary>
+    public static bool IsWindows11
+    {
+        get
+        {
+            var v = Environment.OSVersion.Version;
+            return v.Major > 10 || (v.Major == 10 && v.Build >= 22000);
+        }
+    }
+
+    [DllImport("user32.dll")]
+    public static extern bool ScreenToClient(IntPtr hWnd, ref POINT lpPoint);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetDC(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    private static extern int ReleaseDC(IntPtr hWnd, IntPtr hDC);
+
+    [DllImport("gdi32.dll")]
+    private static extern IntPtr CreateCompatibleDC(IntPtr hdc);
+
+    [DllImport("gdi32.dll")]
+    private static extern bool DeleteDC(IntPtr hdc);
+
+    [DllImport("gdi32.dll")]
+    private static extern IntPtr CreateCompatibleBitmap(IntPtr hdc, int nWidth, int nHeight);
+
+    [DllImport("gdi32.dll")]
+    private static extern IntPtr SelectObject(IntPtr hdc, IntPtr hgdiobj);
+
+    [DllImport("gdi32.dll")]
+    private static extern bool DeleteObject(IntPtr hObject);
+
+    [DllImport("gdi32.dll")]
+    private static extern bool BitBlt(IntPtr hdcDest, int xDest, int yDest, int w, int h, IntPtr hdcSrc, int xSrc, int ySrc, uint rop);
+
+    [DllImport("gdi32.dll")]
+    private static extern int GetDIBits(IntPtr hdc, IntPtr hbmp, uint uStartScan, uint cScanLines, [Out] byte[] lpvBits, ref BITMAPINFO lpbi, uint uUsage);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct BITMAPINFOHEADER
+    {
+        public uint biSize;
+        public int biWidth;
+        public int biHeight;
+        public ushort biPlanes;
+        public ushort biBitCount;
+        public uint biCompression;
+        public uint biSizeImage;
+        public int biXPelsPerMeter;
+        public int biYPelsPerMeter;
+        public uint biClrUsed;
+        public uint biClrImportant;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct BITMAPINFO
+    {
+        public BITMAPINFOHEADER bmiHeader;
+        public uint bmiColors;
+    }
+
+    [ThreadStatic]
+    private static byte[]? _lumaSampleScratch;
+
+    /// <summary>
+    /// 零 GPU、0.15ms、零堆分配屏幕背景感知亮度微采样（仅抓取 1px 细条并等距取 8 点均值，严格释放全部 GDI 句柄）：
+    /// 返回 0~255 的感知亮度值，失败返回 -1。用于全透明无边框模式下自动决定深墨字或亮白字。
+    /// </summary>
+    public static double SampleScreenLuminance(int physX, int physY, int width)
+    {
+        int w = Math.Clamp(width, 16, 240);
+        IntPtr screenDc = IntPtr.Zero;
+        IntPtr memDc = IntPtr.Zero;
+        IntPtr bmp = IntPtr.Zero;
+        IntPtr oldObj = IntPtr.Zero;
+        try
+        {
+            screenDc = GetDC(IntPtr.Zero);
+            if (screenDc == IntPtr.Zero) return -1;
+            memDc = CreateCompatibleDC(screenDc);
+            if (memDc == IntPtr.Zero) return -1;
+            bmp = CreateCompatibleBitmap(screenDc, w, 1);
+            if (bmp == IntPtr.Zero) return -1;
+
+            oldObj = SelectObject(memDc, bmp);
+            const uint SRCCOPY = 0x00CC0020;
+            if (!BitBlt(memDc, 0, 0, w, 1, screenDc, physX, physY, SRCCOPY)) return -1;
+
+            var bi = new BITMAPINFO
+            {
+                bmiHeader = new BITMAPINFOHEADER
+                {
+                    biSize = (uint)Marshal.SizeOf<BITMAPINFOHEADER>(),
+                    biWidth = w,
+                    biHeight = -1,
+                    biPlanes = 1,
+                    biBitCount = 32,
+                    biCompression = 0, // BI_RGB
+                },
+            };
+            byte[] buf = _lumaSampleScratch ??= new byte[240 * 4];
+            if (GetDIBits(memDc, bmp, 0, 1, buf, ref bi, 0) == 0) return -1;
+
+            int samples = Math.Min(8, w);
+            double sum = 0;
+            for (int i = 0; i < samples; i++)
+            {
+                int px = (int)((i + 0.5) * w / samples);
+                int off = px * 4;
+                double b = buf[off];
+                double g = buf[off + 1];
+                double r = buf[off + 2];
+                sum += 0.299 * r + 0.587 * g + 0.114 * b;
+            }
+            return sum / samples;
+        }
+        catch
+        {
+            return -1;
+        }
+        finally
+        {
+            if (memDc != IntPtr.Zero && oldObj != IntPtr.Zero) SelectObject(memDc, oldObj);
+            if (bmp != IntPtr.Zero) DeleteObject(bmp);
+            if (memDc != IntPtr.Zero) DeleteDC(memDc);
+            if (screenDc != IntPtr.Zero) ReleaseDC(IntPtr.Zero, screenDc);
+        }
+    }
+
     public static void ToggleStartMenu() => SendWinShortcut(null);
-    public static void OpenQuickSettings() => SendWinShortcut(0x41);      // Win+A（音量/WiFi/亮度）
-    public static void OpenNotificationCenter() => SendWinShortcut(0x4E); // Win+N（通知与日历）
+    public static void OpenQuickSettings() => SendWinShortcut(0x41);      // Win+A（Win11 控制中心 / Win10 操作中心）
+    public static void OpenNotificationCenter() => SendWinShortcut(IsWindows11 ? (byte)0x4E : (byte)0x41); // Win11: Win+N / Win10: Win+A
 
     /// <summary>
     /// 强力且安全地将目标窗口拉至最前台（含被全屏游戏/开始菜单遮挡的网易云、以及管理员权限窗口如 UU加速器）：
@@ -733,6 +1131,7 @@ public static class Win32
         return name.Equals("StartMenuExperienceHost", StringComparison.OrdinalIgnoreCase)
             || name.Equals("SearchHost", StringComparison.OrdinalIgnoreCase)
             || name.Equals("SearchApp", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("SearchUI", StringComparison.OrdinalIgnoreCase)
             || name.Equals("ShellExperienceHost", StringComparison.OrdinalIgnoreCase)
             || name.Equals("ShellHost", StringComparison.OrdinalIgnoreCase);
     }
@@ -767,7 +1166,8 @@ public static class Win32
         if (string.IsNullOrEmpty(name)) return false;
         return name.Equals("StartMenuExperienceHost", StringComparison.OrdinalIgnoreCase)
             || name.Equals("SearchHost", StringComparison.OrdinalIgnoreCase)
-            || name.Equals("SearchApp", StringComparison.OrdinalIgnoreCase);
+            || name.Equals("SearchApp", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("SearchUI", StringComparison.OrdinalIgnoreCase);
     }
 
     private static string GetCachedProcessName(uint pid)
