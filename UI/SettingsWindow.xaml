@@ -1,0 +1,164 @@
+<Window x:Class="GlassDesk.UI.SettingsWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="GlassDesk v1.0.0 · 液态冰晶桌面控制中心"
+        Width="600"
+        Height="800"
+        MinWidth="520"
+        MinHeight="620"
+        WindowStartupLocation="CenterScreen"
+        ResizeMode="CanResize"
+        Background="#111522"
+        Foreground="#EDF2FF">
+    <Window.Resources>
+        <Style TargetType="CheckBox">
+            <Setter Property="Foreground" Value="#DCE5FA"/>
+            <Setter Property="FontSize" Value="13"/>
+            <Setter Property="Margin" Value="0,5"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="VerticalContentAlignment" Value="Top"/>
+            <Setter Property="ContentTemplate">
+                <Setter.Value>
+                    <DataTemplate>
+                        <TextBlock Text="{Binding}" TextWrapping="Wrap" LineHeight="19"/>
+                    </DataTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+        <Style x:Key="ActionBtn" TargetType="Button">
+            <Setter Property="Height" Value="33"/>
+            <Setter Property="Padding" Value="12,0"/>
+            <Setter Property="Foreground" Value="#E8EFFD"/>
+            <Setter Property="Background" Value="#1C2336"/>
+            <Setter Property="BorderBrush" Value="#364666"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="FontSize" Value="12.5"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="Bd" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}" CornerRadius="8" Padding="{TemplateBinding Padding}">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Bd" Property="Background" Value="#2A3654"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+    </Window.Resources>
+
+    <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="20,18">
+        <StackPanel>
+            <!-- 标题 -->
+            <StackPanel Margin="0,0,0,14">
+                <TextBlock Text="✨ GlassDesk v1.0.0 · 双屏液态冰晶控制中心" FontSize="19.5" FontWeight="Bold" Foreground="#F4F7FF" TextWrapping="Wrap"/>
+                <TextBlock Text="零 GPU 驱动纯软件引擎 · 矢量高清缩放 · 按软件自动记忆输入法 · Win/左Alt+Tab 精准唤醒" FontSize="12" Foreground="#8FA0C4" Margin="0,4,0,0" TextWrapping="Wrap"/>
+            </StackPanel>
+
+            <!-- 主题与材质 -->
+            <Border Background="#181E30" BorderBrush="#29344E" BorderThickness="1" CornerRadius="12" Padding="15" Margin="0,0,0,12">
+                <StackPanel>
+                    <TextBlock Text="🎨 液态玻璃主题与材质（实时生效）" FontSize="13.5" FontWeight="SemiBold" Foreground="#C4D9FF" Margin="0,0,0,10"/>
+
+                    <WrapPanel Orientation="Horizontal" Margin="0,0,0,10">
+                        <Button Content="💎 纯白冰晶（推荐）" Style="{StaticResource ActionBtn}" Margin="0,0,8,4" Click="ThemeCrystal_Click"/>
+                        <Button Content="🌸 樱雾粉紫（壁纸绝配）" Style="{StaticResource ActionBtn}" Margin="0,0,8,4" Click="ThemeSakura_Click"/>
+                        <Button Content="🌌 暗夜黑曜" Style="{StaticResource ActionBtn}" Margin="0,0,8,4" Click="ThemeObsidian_Click"/>
+                    </WrapPanel>
+
+                    <DockPanel Margin="0,2">
+                        <TextBlock Text="背景不透明度（0% 透出原始壁纸）  " FontSize="12.5" Foreground="#CFD9F2"/>
+                        <TextBlock x:Name="ValOpacity" DockPanel.Dock="Right" Text="22%" FontSize="12" Foreground="#89B8FF"/>
+                    </DockPanel>
+                    <Slider x:Name="SliderOpacity" Minimum="0" Maximum="0.72" SmallChange="0.02" LargeChange="0.05" Margin="0,2,0,8" ValueChanged="Slider_ValueChanged"/>
+
+                    <DockPanel Margin="0,2">
+                        <TextBlock Text="边框亮度（0% 隐藏边框）  " FontSize="12.5" Foreground="#CFD9F2"/>
+                        <TextBlock x:Name="ValGlow" DockPanel.Dock="Right" Text="65%" FontSize="12" Foreground="#89B8FF"/>
+                    </DockPanel>
+                    <Slider x:Name="SliderGlow" Minimum="0" Maximum="0.95" SmallChange="0.02" LargeChange="0.05" Margin="0,2,0,8" ValueChanged="Slider_ValueChanged"/>
+
+                    <DockPanel Margin="0,2">
+                        <TextBlock Text="桌面图标大小  " FontSize="12.5" Foreground="#CFD9F2"/>
+                        <TextBlock x:Name="ValIconSize" DockPanel.Dock="Right" Text="38 px" FontSize="12" Foreground="#89B8FF"/>
+                    </DockPanel>
+                    <Slider x:Name="SliderIconSize" Minimum="30" Maximum="52" TickFrequency="2" IsSnapToTickEnabled="True" Margin="0,2,0,8" ValueChanged="Slider_ValueChanged"/>
+
+                    <DockPanel Margin="0,2">
+                        <TextBlock x:Name="ValDockScale" DockPanel.Dock="Right" Text="100%" FontSize="12" Foreground="#89B8FF" Margin="8,0,0,0"/>
+                        <TextBlock Text="底部 Dock 缩放（也可直接拖 Dock 上/下/左/右四边自由调节）" FontSize="12.5" Foreground="#CFD9F2" TextWrapping="Wrap"/>
+                    </DockPanel>
+                    <Slider x:Name="SliderDockScale" Minimum="0.70" Maximum="1.65" SmallChange="0.05" LargeChange="0.05" Margin="0,2,0,8" ValueChanged="Slider_ValueChanged"/>
+
+                    <DockPanel Margin="0,2">
+                        <TextBlock x:Name="ValDockMargin" DockPanel.Dock="Right" Text="6 px" FontSize="12" Foreground="#89B8FF" Margin="8,0,0,0"/>
+                        <TextBlock Text="底部 Dock 离屏底距离（0 px 紧贴底边，也可直接拖下边缘）" FontSize="12.5" Foreground="#CFD9F2" TextWrapping="Wrap"/>
+                    </DockPanel>
+                    <Slider x:Name="SliderDockMargin" Minimum="0" Maximum="48" TickFrequency="2" IsSnapToTickEnabled="True" Margin="0,2,0,6" ValueChanged="Slider_ValueChanged"/>
+
+                    <WrapPanel Orientation="Horizontal" Margin="0,2,0,0">
+                        <Button Content="↔ 铺满整条底边（左右贴边贴底）" Style="{StaticResource ActionBtn}" Margin="0,0,8,4" Click="FullWidthDockBtn_Click"/>
+                        <Button Content="↺ 恢复居中自动宽与默认大小" Style="{StaticResource ActionBtn}" Margin="0,0,8,4" Click="ResetDockSizeBtn_Click"/>
+                    </WrapPanel>
+                </StackPanel>
+            </Border>
+
+            <!-- 赏壁纸桌面布局切换 -->
+            <Border Background="#181E30" BorderBrush="#29344E" BorderThickness="1" CornerRadius="12" Padding="15" Margin="0,0,0,12">
+                <StackPanel>
+                    <TextBlock Text="🖼 桌面收纳布局（一键切换，赏壁纸更爽）" FontSize="13.5" FontWeight="SemiBold" Foreground="#C4D9FF" Margin="0,0,0,10"/>
+                    <WrapPanel Orientation="Horizontal" Margin="0,0,0,8">
+                        <Button Content="✨ 单盒多标签（85%纯净壁纸）" Style="{StaticResource ActionBtn}" Margin="0,0,8,6" Click="LayoutTabbed_Click"/>
+                        <Button Content="📐 左右双盒多标签" Style="{StaticResource ActionBtn}" Margin="0,0,8,6" Click="LayoutDual_Click"/>
+                        <Button Content="🧩 四盒全展开" Style="{StaticResource ActionBtn}" Margin="0,0,8,6" Click="LayoutQuad_Click"/>
+                    </WrapPanel>
+                    <WrapPanel Orientation="Horizontal">
+                        <Button Content="全部展开" Style="{StaticResource ActionBtn}" Margin="0,0,8,4" Click="ExpandAllBtn_Click"/>
+                        <Button Content="全部卷帘折叠" Style="{StaticResource ActionBtn}" Margin="0,0,8,4" Click="CollapseAllBtn_Click"/>
+                        <Button Content="刷新桌面图标" Style="{StaticResource ActionBtn}" Margin="0,0,8,4" Click="RefreshBtn_Click"/>
+                        <Button Content="🖥 桌面盒移到主/副屏" Style="{StaticResource ActionBtn}" Margin="0,0,8,4" Click="MoveFencesScreenBtn_Click"/>
+                    </WrapPanel>
+                </StackPanel>
+            </Border>
+
+            <!-- 核心功能开关 -->
+            <Border Background="#181E30" BorderBrush="#29344E" BorderThickness="1" CornerRadius="12" Padding="15" Margin="0,0,0,12">
+                <StackPanel>
+                    <TextBlock Text="⚙ 颜值与行为开关" FontSize="13.5" FontWeight="SemiBold" Foreground="#C4D9FF" Margin="0,0,0,8"/>
+                    <CheckBox x:Name="ChkHideShortcutArrows" Content="去除快捷方式蓝色小箭头（图标瞬间干净高级）" Click="Switch_Changed"/>
+                    <CheckBox x:Name="ChkShowClock" Content="显示左上角全透明极简艺术大时钟（可拖拽摆放）" Click="Switch_Changed"/>
+                    <CheckBox x:Name="ChkAutoRollUp" Content="开启收纳盒自动卷帘（鼠标离开缩成细条，97%纯净壁纸）" Click="Switch_Changed"/>
+                    <TextBlock Text="托盘图标可直接点击或右键。点击 ∧ 打开更多图标。" FontSize="12" Foreground="#A9BCDE" Margin="0,4"/>
+                    <CheckBox x:Name="ChkHideDesktopIcons" Content="隐藏系统杂乱原生桌面图标（仅展示液态玻璃盒）" Click="Switch_Changed"/>
+                    <CheckBox x:Name="ChkEnableDock" Content="启用底部液态玻璃悬浮 Dock 栏" Click="Switch_Changed"/>
+                    <CheckBox x:Name="ChkHideTaskbar" Content="用主/副屏液态 Dock 替代系统任务栏并合入托盘（取消即全屏恢复）" Click="Switch_Changed"/>
+                    <CheckBox x:Name="ChkReleaseWorkArea" Content="释放底部 48px 原生任务栏预留区（勾选后最大化窗口铺满至屏底；取消后留出底部任务栏空间）" Click="Switch_Changed"/>
+                    <CheckBox x:Name="ChkFullscreenHide" Content="全屏游戏 / 全屏视频时自动隐藏 Dock（仅认 Win 键与 左Alt+Tab 唤醒，防一切弹窗误触）" Click="Switch_Changed"/>
+                    <CheckBox x:Name="ChkAutoSwitchIme" Content="智能输入法记忆（自动记住每个软件你最后一次使用的中/英文，重启也保留；首次打开的游戏默认纯英文防卡键）" Click="Switch_Changed"/>
+                    <StackPanel Orientation="Horizontal" Margin="24,0,0,6">
+                        <TextBlock x:Name="ImeMemoryHint" Text="已自动记住 0 个软件的输入法习惯 · 右键 Dock 图标可强制锁定" FontSize="11.5" Foreground="#8EA2C8" VerticalAlignment="Center" Margin="0,0,10,0"/>
+                        <Button Content="清空记忆" Style="{StaticResource ActionBtn}" Height="24" Padding="8,0" FontSize="11.5" Click="ClearImeMemoryBtn_Click"/>
+                    </StackPanel>
+                    <CheckBox x:Name="ChkEdgeAutoHide" Content="Dock 自动贴底隐藏，鼠标滑到底边时弹出" Click="Switch_Changed"/>
+                    <CheckBox x:Name="ChkAutoStart" Content="随 Windows 开机自动启动 GlassDesk" Click="Switch_Changed"/>
+                </StackPanel>
+            </Border>
+
+            <!-- 安全与退出 -->
+            <Border Background="#181E30" BorderBrush="#29344E" BorderThickness="1" CornerRadius="12" Padding="15">
+                <StackPanel>
+                    <TextBlock x:Name="DiagText" Text="状态：零 DLL 注入安全运行中" FontSize="12" Foreground="#94A6C9" Margin="0,0,0,10" TextWrapping="Wrap"/>
+                    <WrapPanel Orientation="Horizontal">
+                        <Button Content="一键恢复系统原生任务栏与图标" Style="{StaticResource ActionBtn}" Margin="0,0,8,6" Click="RestoreNativeBtn_Click"/>
+                        <Button Content="打开配置目录" Style="{StaticResource ActionBtn}" Margin="0,0,8,6" Click="OpenConfigDirBtn_Click"/>
+                        <Button Content="安全退出 GlassDesk" Style="{StaticResource ActionBtn}" Background="#3D1F26" BorderBrush="#7A3644" Foreground="#FFB4BE" Margin="0,0,0,6" Click="ExitAppBtn_Click"/>
+                    </WrapPanel>
+                </StackPanel>
+            </Border>
+        </StackPanel>
+    </ScrollViewer>
+</Window>
